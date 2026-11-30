@@ -16,6 +16,7 @@
 "palette.menu.new-terminal" = "新建终端";
 "palette.menu.file-manager" = "文件管理器";
 "palette.menu.new-browser" = "新建浏览器";
+"palette.menu.agents" = "运行中的 Agent…";
 "palette.menu.themes" = "主题…";
 "palette.menu.backgrounds" = "背景…";
 "palette.menu.visible-columns" = "每屏列数";
@@ -38,3 +39,7 @@
 
 "palette.background.choose-image" = "选择图片…";
 "palette.background.empty" = "当前主题没有背景图（显示纯色）——可选择自己的图片";
+
+/* MARK: - agent picker */
+
+"palette.agents.empty" = "当前没有正在运行的 Agent";

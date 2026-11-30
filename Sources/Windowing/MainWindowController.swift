@@ -99,6 +99,7 @@ final class MainWindowController: BaseTerminalController {
     /// Two-finger swipes / mouse wheel inside the horizontal theme carousel.
     private var themeSwipeStep = SwipeStep()
     private var lastThemeWheelStep: TimeInterval = -.greatestFiniteMagnitude
+    private var agentPanelTimer: Timer?
     /// This screen's index (0 = the first screen, whose title is always `QuickTerm`); once closed
     /// the index can be reused by a new screen.
     let screenIndex: Int
@@ -963,6 +964,8 @@ final class MainWindowController: BaseTerminalController {
     /// go red.
     private func teardown() {
         guard !isClosed else { return }
+        agentPanelTimer?.invalidate()
+        agentPanelTimer = nil
         if model.activePanel == .themes { dismissPanel() }
         isClosed = true
         flushPendingCloses()
@@ -1054,6 +1057,7 @@ final class MainWindowController: BaseTerminalController {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
         if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor) }
+        agentPanelTimer?.invalidate()
     }
 
     // MARK: WM actions (spec §5.1 plus §4.2-bis; dispatched on the active layout)
@@ -1203,6 +1207,12 @@ final class MainWindowController: BaseTerminalController {
 
         case .keybindingHelp:
             openPanel(.keybindings)
+        case .agentPicker:
+            if model.activePanel == .agents {
+                dismissPanel()
+            } else {
+                openPanel(.agents)
+            }
         case .mainMenu:
             openPanel(.menu)
         case .scratchpad:
@@ -1611,6 +1621,8 @@ final class MainWindowController: BaseTerminalController {
     // MARK: Overlay panels (Walker style)
 
     func openPanel(_ panel: OverlayPanel, selection: Int = 0) {
+        agentPanelTimer?.invalidate()
+        agentPanelTimer = nil
         if model.activePanel == .themes, panel != .themes {
             themeManager.cancelThemePreview()
         }
@@ -1620,12 +1632,43 @@ final class MainWindowController: BaseTerminalController {
         if panel == .keybindings {
             model.keybindingRows = keybindings.displayBindings()
         }
+        if panel == .agents {
+            refreshAgentPickerItems(preservingSelection: false)
+            model.activePanel = .agents
+            agentPanelTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.model.activePanel == .agents else { return }
+                    self.refreshAgentPickerItems(preservingSelection: true)
+                }
+            }
+            return
+        }
         model.activePanel = panel
         model.panelSelection = selection
     }
 
+    func refreshAgentPickerItems(preservingSelection: Bool) {
+        let items = AgentListModel.items(in: session.screens)
+        if preservingSelection {
+            let selectedID = model.agentItems.indices.contains(model.panelSelection)
+                ? model.agentItems[model.panelSelection].paneID : nil
+            model.agentItems = items
+            if let selectedID, let kept = items.firstIndex(where: { $0.paneID == selectedID }) {
+                model.panelSelection = kept
+            } else {
+                model.panelSelection = min(model.panelSelection, max(0, items.count - 1))
+            }
+        } else {
+            model.agentItems = items
+            model.panelSelection = AgentListModel.defaultSelection(
+                for: items, focusedPaneID: focusedPane?.id)
+        }
+    }
+
     /// Close the active overlay panel without confirming, reverting any live theme preview.
     func dismissPanel() {
+        agentPanelTimer?.invalidate()
+        agentPanelTimer = nil
         if model.activePanel == .themes {
             themeManager.cancelThemePreview()
         }
@@ -1679,6 +1722,7 @@ final class MainWindowController: BaseTerminalController {
         // The last entry in the backgrounds panel is "choose an image".
         case .backgrounds: themeManager.backgroundChoices.count + 1
         case .menu: MenuEntry.allCases.count
+        case .agents: model.agentItems.count
         case .keybindings, nil: 0
         }
     }
@@ -1711,6 +1755,35 @@ final class MainWindowController: BaseTerminalController {
                 stepThemeSelection(by: 1)
                 return true
             case "up", "down":
+                return true
+            case "return":
+                choosePanelItem(model.panelSelection)
+                return true
+            default:
+                return false
+            }
+        }
+        if model.activePanel == .agents {
+            let bareMods = event.modifierFlags.intersection([.command, .control, .option]).isEmpty
+            switch key {
+            case "escape":
+                dismissPanel()
+                return true
+            case "up":
+                let n = model.agentItems.count
+                if n > 0 { model.panelSelection = (model.panelSelection - 1 + n) % n }
+                return true
+            case "k" where bareMods:
+                let n = model.agentItems.count
+                if n > 0 { model.panelSelection = (model.panelSelection - 1 + n) % n }
+                return true
+            case "down":
+                let n = model.agentItems.count
+                if n > 0 { model.panelSelection = (model.panelSelection + 1) % n }
+                return true
+            case "j" where bareMods:
+                let n = model.agentItems.count
+                if n > 0 { model.panelSelection = (model.panelSelection + 1) % n }
                 return true
             case "return":
                 choosePanelItem(model.panelSelection)
@@ -1781,10 +1854,23 @@ final class MainWindowController: BaseTerminalController {
             case .toggleGaps: perform(.toggleGaps)
             case .toggleOpacity: perform(.toggleOpacity)
             case .keybindings: perform(.keybindingHelp)
+            case .agents: perform(.agentPicker)
             case .settings: openSettingsFile()
             case .about: NSApp.orderFrontStandardAboutPanel(nil)
             case .visibleColumns, nil: break  // visibleColumns was handled above
             }
+        case .agents:
+            agentPanelTimer?.invalidate()
+            agentPanelTimer = nil
+            let items = model.agentItems
+            model.activePanel = nil
+            guard items.indices.contains(index) else { return }
+            let targetID = items[index].paneID
+            guard let hit = ControlResolver.addressablePanes(in: session.screens).first(where: { $0.pane.id == targetID }) else {
+                return
+            }
+            hit.controller.reveal(hit.pane, in: hit.workspace)
+            hit.controller.holdFocus(on: hit.pane, for: NoticeRouting.hoverFocusHold)
         case .keybindings, nil:
             model.activePanel = nil
         }

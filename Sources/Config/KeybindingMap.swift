@@ -112,6 +112,7 @@ struct KeybindingMap {
         KeyCombo(key: ",", .command): .openSettings,
         KeyCombo(key: "escape", .command): .exitFullscreen,
         KeyCombo(key: "t", .command): .toggleFloat,
+        KeyCombo(key: "a", [.command, .option]): .agentPicker,
     ]
 
     /// Event -> action. On the resize family, an extra Shift means a 10px fine step (`precise`).

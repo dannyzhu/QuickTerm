@@ -6,11 +6,12 @@ enum OverlayPanel: Equatable {
     case backgrounds
     case keybindings   // Cmd+K cheat sheet
     case menu          // Cmd+Alt+Space main menu
+    case agents
 }
 
 /// Main menu entries (the spec §4.6 v1 list).
 enum MenuEntry: Int, CaseIterable {
-    case newTerminal, fileManager, browser, themes, backgrounds, visibleColumns
+    case newTerminal, fileManager, browser, agents, themes, backgrounds, visibleColumns
     case toggleBar, toggleGaps, toggleOpacity
     case keybindings, settings, about
 
@@ -21,6 +22,7 @@ enum MenuEntry: Int, CaseIterable {
         case .newTerminal: L("palette.menu.new-terminal")
         case .fileManager: L("palette.menu.file-manager")
         case .browser: L("palette.menu.new-browser")
+        case .agents: L("palette.menu.agents")
         case .themes: L("palette.menu.themes")
         case .backgrounds: L("palette.menu.backgrounds")
         case .visibleColumns: L("palette.menu.visible-columns")
@@ -38,6 +40,7 @@ enum MenuEntry: Int, CaseIterable {
         case .newTerminal: "plus.rectangle"
         case .fileManager: "folder"
         case .browser: "globe"
+        case .agents: "cpu"
         case .themes: "paintpalette"
         case .backgrounds: "photo"
         case .visibleColumns: "rectangle.split.3x1"
@@ -71,6 +74,7 @@ struct OverlayPanelView: View {
             case .backgrounds: backgroundGrid
             case .keybindings: keybindingList
             case .menu: menuList
+            case .agents: AgentPickerListView(model: model, onChoose: onChoose)
             case .themes, nil: EmptyView()
             }
         }
@@ -82,7 +86,11 @@ struct OverlayPanelView: View {
     }
 
     private var panelWidth: CGFloat {
-        model.activePanel == .keybindings ? 560 : 420
+        switch model.activePanel {
+        case .agents: 680
+        case .keybindings: 560
+        default: 420
+        }
     }
 
     // MARK: Background picker (a grid of thumbnails, spec §4.3)

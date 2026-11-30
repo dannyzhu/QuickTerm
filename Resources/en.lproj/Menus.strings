@@ -57,6 +57,7 @@
 "menu.pane.toggle-zoom" = "Zoom Pane";
 "menu.pane.find" = "Find in Pane";
 "menu.pane.equalize" = "Equalize All";
+"menu.pane.running-agents" = "Running Agents…";
 
 "menu.window" = "Window";
 "menu.window.new-screen" = "New Screen";

@@ -27,6 +27,7 @@ final class KeybindingMapTests: XCTestCase {
             ("up", [.command, .control], .resizeUp), ("down", [.command, .control], .resizeDown),
             ("tab", .option, .cyclePaneNext), ("tab", [.option, .shift], .cyclePanePrev),
             ("]", .command, .cyclePaneNext), ("[", .command, .cyclePanePrev),
+            ("a", [.command, .option], .agentPicker),
         ]
         for (key, mods, expected) in table {
             let hit = map.action(key: key, modifiers: mods)
@@ -84,6 +85,7 @@ final class KeybindingMapTests: XCTestCase {
         // Never intercept terminal-level keys (spec §5.4).
         XCTAssertNil(map.action(key: "c", modifiers: .command), "Cmd+C must pass through")
         XCTAssertNil(map.action(key: "v", modifiers: .command), "Cmd+V must pass through")
+        XCTAssertNil(map.action(key: "a", modifiers: .command), "Cmd+A Select All must not be intercepted by the WM map")
         // Cmd+- / Cmd+= / Cmd+0 are browser-only actions now: the table still binds them, but with a
         // terminal focused the monitor does not consume them, so they reach the engine's font sizing.
         let minus = map.action(key: "-", modifiers: .command)

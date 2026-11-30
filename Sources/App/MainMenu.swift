@@ -111,6 +111,8 @@ enum MainMenu {
         paneMenu.addItem(wm(.toggleZoom, title: L("menu.pane.toggle-zoom"), key: "f", modifiers: [.command, .shift], delegate: delegate))
         paneMenu.addItem(wm(.find, title: L("menu.pane.find"), key: "f", delegate: delegate))
         paneMenu.addItem(wm(.equalize, title: L("menu.pane.equalize"), key: "=", modifiers: [.command, .control], delegate: delegate))
+        paneMenu.addItem(.separator())
+        paneMenu.addItem(wm(.agentPicker, title: L("menu.pane.running-agents"), key: "a", modifiers: [.command, .option], delegate: delegate))
         main.setSubmenu(paneMenu, for: paneItem)
 
         // Window menu (the system-standard one; AppKit appends the window list at the end itself).

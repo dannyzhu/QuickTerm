@@ -46,6 +46,7 @@
 "menu.pane.toggle-zoom" = "Pane 缩放";
 "menu.pane.find" = "在 Pane 内搜索";
 "menu.pane.equalize" = "全部等分";
+"menu.pane.running-agents" = "运行中的 Agent…";
 
 "menu.window" = "窗口";
 "menu.window.new-screen" = "新建屏幕";

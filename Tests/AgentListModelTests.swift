@@ -1,0 +1,195 @@
+import XCTest
+@testable import QuickTerm
+
+@MainActor
+final class AgentListModelTests: XCTestCase {
+    private let since = Date(timeIntervalSince1970: 1_700_000_000)
+    private var previousLanguage: AppLanguage!
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        previousLanguage = Localization.shared.language
+        Localization.shared.setLanguage(.en)
+    }
+
+    override func tearDown() {
+        Localization.shared.setLanguage(previousLanguage)
+        super.tearDown()
+    }
+
+    private func makeStatus(
+        name: String = "Claude Code",
+        state: AgentState = .working,
+        detail: AgentDetail? = nil,
+        tool: String? = nil,
+        message: String? = nil,
+        progress: Int? = nil
+    ) -> AgentStatus {
+        AgentStatus(
+            agent: "claude-code",
+            name: name,
+            state: state,
+            detail: detail,
+            tool: tool,
+            message: message,
+            since: since,
+            evidence: .hook,
+            progress: progress
+        )
+    }
+
+    private func makeItem(
+        paneID: UUID = UUID(),
+        screenNumber: Int = 1,
+        showScreenPrefix: Bool = false,
+        workspaceNumber: Int = 1,
+        paneNumber: Int = 1,
+        customTitle: String? = nil,
+        status: AgentStatus? = nil
+    ) -> AgentPickerItem {
+        AgentPickerItem(
+            paneID: paneID,
+            screenNumber: screenNumber,
+            showScreenPrefix: showScreenPrefix,
+            workspaceNumber: workspaceNumber,
+            paneNumber: paneNumber,
+            customTitle: customTitle,
+            status: status ?? makeStatus()
+        )
+    }
+
+    // MARK: Location badge
+
+    func testLocationBadgeSingleVsMultiScreen() {
+        let single = makeItem(screenNumber: 1, showScreenPrefix: false,
+                              workspaceNumber: 1, paneNumber: 2)
+        XCTAssertEqual(single.locationBadge, "W1·P2")
+        XCTAssertEqual(single.formatted(now: since, language: .en).location, "W1·P2")
+
+        let multi = makeItem(screenNumber: 2, showScreenPrefix: true,
+                             workspaceNumber: 1, paneNumber: 2)
+        XCTAssertEqual(multi.locationBadge, "S2·W1·P2")
+        XCTAssertEqual(multi.formatted(now: since, language: .en).location, "S2·W1·P2")
+    }
+
+    // MARK: Description formatting
+
+    func testDescriptionDeduplicatesAndCombinesFields() {
+        let now = since.addingTimeInterval(15)
+
+        // All head parts + message.
+        let full = makeItem(
+            customTitle: "api-server",
+            status: makeStatus(tool: "Bash", message: "running unit tests", progress: 42)
+        ).formatted(now: now, language: .en)
+        XCTAssertEqual(full.descriptionText, "api-server · Bash · 42%: running unit tests")
+        XCTAssertEqual(full.agentName, "Claude Code")
+        XCTAssertEqual(full.elapsedText, "15s")
+
+        // Head parts only (no message).
+        let headOnly = makeItem(
+            customTitle: "frontend",
+            status: makeStatus(tool: "Edit", progress: 80)
+        ).formatted(now: now, language: .en)
+        XCTAssertEqual(headOnly.descriptionText, "frontend · Edit · 80%")
+
+        // Message only (no customTitle, tool, or progress).
+        let messageOnly = makeItem(
+            customTitle: nil,
+            status: makeStatus(message: "waiting for approval")
+        ).formatted(now: now, language: .en)
+        XCTAssertEqual(messageOnly.descriptionText, "waiting for approval")
+
+        // Custom title equal to agent name is omitted to avoid duplication.
+        let sameAsName = makeItem(
+            customTitle: "Claude Code",
+            status: makeStatus(name: "Claude Code", tool: "Read", message: "config.toml")
+        ).formatted(now: now, language: .en)
+        XCTAssertEqual(sameAsName.descriptionText, "Read: config.toml")
+
+        // Custom title equal to agent name with no other fields falls back to em dash.
+        let onlySameAsName = makeItem(
+            customTitle: "Claude Code",
+            status: makeStatus(name: "Claude Code")
+        ).formatted(now: now, language: .en)
+        XCTAssertEqual(onlySameAsName.descriptionText, "—")
+
+        // Empty / nil fields fall back to em dash.
+        let empty = makeItem(
+            customTitle: "",
+            status: makeStatus(tool: "", message: "")
+        ).formatted(now: now, language: .en)
+        XCTAssertEqual(empty.descriptionText, "—")
+
+        // Control characters are stripped through TitleRules.fromTypedInput.
+        let dirty = makeItem(
+            customTitle: "build\u{1B}[31m",
+            status: makeStatus(message: "line1\nline2")
+        ).formatted(now: now, language: .en)
+        XCTAssertFalse(dirty.descriptionText.contains("\u{1B}"))
+        XCTAssertFalse(dirty.descriptionText.contains("\n"))
+        XCTAssertEqual(dirty.descriptionText, "build[31m: line1line2")
+    }
+
+    // MARK: Default selection
+
+    func testDefaultSelectionPrioritizesAlertThenFocusedThenFirst() {
+        let paneA = UUID()
+        let paneB = UUID()
+        let paneC = UUID()
+        let paneD = UUID()
+
+        // Blocked takes priority over focused pane.
+        let withBlocked = [
+            makeItem(paneID: paneA, status: makeStatus(state: .working)),
+            makeItem(paneID: paneB, status: makeStatus(state: .idle)),
+            makeItem(paneID: paneC, status: makeStatus(state: .blocked, detail: .approval))
+        ]
+        XCTAssertEqual(AgentListModel.defaultSelection(for: withBlocked, focusedPaneID: paneB), 2)
+
+        // Error also takes priority over focused pane; first alert wins when multiple exist.
+        let withErrorAndBlocked = [
+            makeItem(paneID: paneA, status: makeStatus(state: .working)),
+            makeItem(paneID: paneB, status: makeStatus(state: .error)),
+            makeItem(paneID: paneC, status: makeStatus(state: .blocked, detail: .input))
+        ]
+        XCTAssertEqual(AgentListModel.defaultSelection(for: withErrorAndBlocked, focusedPaneID: paneA), 1)
+
+        // No alerts: falls back to focused pane.
+        let noAlerts = [
+            makeItem(paneID: paneA, status: makeStatus(state: .working)),
+            makeItem(paneID: paneB, status: makeStatus(state: .done)),
+            makeItem(paneID: paneC, status: makeStatus(state: .idle))
+        ]
+        XCTAssertEqual(AgentListModel.defaultSelection(for: noAlerts, focusedPaneID: paneB), 1)
+
+        // No alerts and focused pane not in list (or nil): falls back to 0.
+        XCTAssertEqual(AgentListModel.defaultSelection(for: noAlerts, focusedPaneID: paneD), 0)
+        XCTAssertEqual(AgentListModel.defaultSelection(for: noAlerts, focusedPaneID: nil), 0)
+
+        // Empty list returns 0.
+        XCTAssertEqual(AgentListModel.defaultSelection(for: [], focusedPaneID: paneA), 0)
+    }
+
+    // MARK: Role mapping
+
+    func testRoleMappingCoversEveryAgentState() {
+        let cases: [(AgentState, AgentPickerItem.Role)] = [
+            (.blocked, .alert),
+            (.error, .alert),
+            (.working, .working),
+            (.done, .done),
+            (.idle, .neutral),
+            (.unknown, .neutral)
+        ]
+
+        for (state, expectedRole) in cases {
+            let item = makeItem(status: makeStatus(state: state))
+            let row = item.formatted(now: since, language: .en)
+            XCTAssertEqual(row.role, expectedRole, "state \(state) should map to role \(expectedRole)")
+            XCTAssertEqual(row.stateText, item.status.localizedStateText)
+            let strip = PaneAgentStrip.Model.make(status: item.status, now: since, language: .en)
+            XCTAssertEqual(row.glyph, strip.glyph)
+        }
+    }
+}

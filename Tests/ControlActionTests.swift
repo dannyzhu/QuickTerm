@@ -17,19 +17,19 @@ final class ControlActionTests: XCTestCase {
         }
     }
 
-    func testActionCountIsStillSixtyEight() {
-        // The spec said 67; `find` (Cmd+F) is the 68th (22 of them hide inside multi-case-per-line declarations). If the
-        // number moves, somebody has to come and change this line on purpose and review the new
-        // action's classification while they are at it — rather than an unclassified action
-        // quietly slipping in
-        XCTAssertEqual(WMAction.allCases.count, 68)
+    func testActionCountIsStillSixtyNine() {
+        // The spec said 67; `find` (Cmd+F) is the 68th and `agent-picker` (Cmd+Option+A) is the 69th
+        // (22 of them hide inside multi-case-per-line declarations). If the number moves, somebody
+        // has to come and change this line on purpose and review the new action's classification
+        // while they are at it — rather than an unclassified action quietly slipping in
+        XCTAssertEqual(WMAction.allCases.count, 69)
     }
 
     func testInteractiveActionsAreRefused() {
         // The ones that open an overlay panel or pop up a menu leave the UI stuck halfway when
         // they are driven over the socket (NSMenu.popUp goes further and blocks the main thread)
         let expected: Set<WMAction> = [.themePicker, .backgroundMenu, .keybindingHelp,
-                                       .mainMenu, .openSettings, .webExtensions, .find]
+                                       .mainMenu, .openSettings, .webExtensions, .find, .agentPicker]
         XCTAssertEqual(ControlCommandTable.interactiveActions, expected)
         for action in expected {
             XCTAssertEqual(ControlCommandTable.actionClass(action), .interactive, "\(action.rawValue)")

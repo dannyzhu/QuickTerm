@@ -234,6 +234,9 @@ final class WorkspaceModel: ObservableObject {
     // The Cmd+K cheat sheet data (the controller fills it from the currently effective mapping when
     // the panel opens)
     @Published var keybindingRows: [(combo: String, action: WMAction)] = []
+
+    // Active agent picker rows (populated when the agents panel opens and refreshed while visible)
+    @Published var agentItems: [AgentPickerItem] = []
 }
 
 struct RootView: View {

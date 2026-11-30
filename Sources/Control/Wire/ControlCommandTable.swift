@@ -935,7 +935,7 @@ enum ControlCommandTable {
     /// The replacement path for these actions is Phase 2's `app set theme ...` / `app set
     /// background ...`.
     static let interactiveActions: Set<WMAction> = [
-        .themePicker, .backgroundMenu, .keybindingHelp, .mainMenu, .openSettings, .webExtensions, .find,
+        .themePicker, .backgroundMenu, .keybindingHelp, .mainMenu, .openSettings, .webExtensions, .find, .agentPicker,
     ]
 
     /// Actions that destroy something of the user's: closing a pane ends the processes inside it.
@@ -956,6 +956,7 @@ enum ControlCommandTable {
         case .openSettings: "It launches an external editor. Edit ~/.config/quickterm/config.toml directly instead."
         case .webExtensions: "It pops up an NSMenu and holds the main thread. Manage extensions inside QuickTerm itself."
         case .find: "The find bar is typed into by a human. To read a pane's text, use quickterm pane capture-text instead."
+        case .agentPicker: "This is an overlay panel for humans. Use quickterm agents list instead, and quickterm pane focus -t <handle> to jump to one."
         default: "This action needs keyboard interaction and cannot be run over the socket."
         }
     }

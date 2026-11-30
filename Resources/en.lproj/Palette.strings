@@ -30,6 +30,7 @@
 "palette.menu.new-terminal" = "New Terminal";
 "palette.menu.file-manager" = "File Manager";
 "palette.menu.new-browser" = "New Browser";
+"palette.menu.agents" = "Running Agents…";
 "palette.menu.themes" = "Themes…";
 "palette.menu.backgrounds" = "Backgrounds…";
 "palette.menu.visible-columns" = "Columns per Screen";
@@ -57,3 +58,7 @@
 
 "palette.background.choose-image" = "Choose an Image…";
 "palette.background.empty" = "This theme ships no background image (a solid color is drawn) — you can pick one of your own.";
+
+/* MARK: - agent picker */
+
+"palette.agents.empty" = "No agents are currently running";
