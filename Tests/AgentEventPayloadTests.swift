@@ -132,6 +132,39 @@ final class AgentEventPayloadTests: XCTestCase {
         XCTAssertNil(payload.value("message", "text"), "a scalar field has no sub-keys")
     }
 
+    /// Agents that emit camelCase protojson payloads (such as Antigravity) reduce onto the same
+    /// snake_case whitelist, and their sensitive metadata fields never survive.
+    func testCamelCasePayloadReducesOntoTheWhitelist() throws {
+        let raw = Data("""
+        {"hookEventName":"PreToolUse",
+         "conversationId":"ec33ebf9-0cba-4100-8142-c61503f6c587",
+         "notificationType":"permission_prompt",
+         "errorType":"tool_error",
+         "toolCall":{"id":"toolu_01","name":"run_command","args":{"CommandLine":"swift test","timeout":30}},
+         "lastUserInput":"secret prompt text",
+         "transcriptPath":"/Users/danny/.gemini/antigravity-cli/brain/id/transcript.jsonl",
+         "artifactDirectoryPath":"/Users/danny/.gemini/antigravity-cli/brain/id",
+         "workspacePaths":["/Users/danny/secret-project"],
+         "cwd":"/Users/danny/secret-project"}
+        """.utf8)
+        let payload = try XCTUnwrap(AgentEventPayload.reduce(raw))
+        XCTAssertEqual(payload.hookEventName, "PreToolUse")
+        XCTAssertEqual(payload.sessionID, "ec33ebf9-0cba-4100-8142-c61503f6c587")
+        XCTAssertEqual(payload.notificationType, "permission_prompt")
+        XCTAssertEqual(payload.errorType, "tool_error")
+        XCTAssertEqual(payload.toolName, "run_command")
+        XCTAssertEqual(payload.toolInput, ["CommandLine": "swift test"])
+
+        let json = String(decoding: try ControlJSON.encoder.encode(payload), as: UTF8.self)
+        XCTAssertFalse(json.contains("secret prompt text"))
+        XCTAssertFalse(json.contains("lastUserInput"))
+        XCTAssertFalse(json.contains("transcriptPath"))
+        XCTAssertFalse(json.contains("transcript.jsonl"))
+        XCTAssertFalse(json.contains("artifactDirectoryPath"))
+        XCTAssertFalse(json.contains("workspacePaths"))
+        XCTAssertFalse(json.contains("secret-project"))
+    }
+
     // MARK: The fixtures
 
     /// Every recorded payload reduces to something a rule file can map, and none of them carries
@@ -148,8 +181,10 @@ final class AgentEventPayloadTests: XCTestCase {
             XCTAssertTrue(Set(object.keys).isSubset(of: AgentPayloadFixtures.wireKeys),
                           "\(agent)/\(event) kept \(Set(object.keys).subtracting(AgentPayloadFixtures.wireKeys))")
             let raws = try XCTUnwrap(try JSONSerialization.jsonObject(with: raw) as? [String: Any])
-            for dropped in ["transcript_path", "cwd", "workspace_dir", "prompt", "tool_response",
-                            "tool_output", "result", "permission_suggestions"] where raws[dropped] != nil {
+            for dropped in ["transcript_path", "transcriptPath", "cwd", "workspace_dir",
+                            "workspacePaths", "artifactDirectoryPath", "prompt", "lastUserInput",
+                            "tool_response", "tool_output", "result", "permission_suggestions"]
+                where raws[dropped] != nil {
                 XCTAssertNil(object[dropped], "\(agent)/\(event) let \(dropped) through")
             }
         }
@@ -168,6 +203,7 @@ final class AgentEventPayloadTests: XCTestCase {
 /// agents share the file name `PreToolUse.json` and a flat resource phase would collapse them —
 /// and because the test host cannot read the source tree (ad-hoc signed, repo under ~/Documents).
 enum AgentPayloadFixtures {
+    static let antigravity = ["SessionStart", "PreInvocation"]
     static let claudeCode = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse",
                              "PermissionRequest", "Notification", "Stop", "StopFailure", "SessionEnd"]
     static let codex = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse",
@@ -178,8 +214,9 @@ enum AgentPayloadFixtures {
                           "SessionEnd"]
 
     static var all: [(String, String)] {
-        claudeCode.map { ("claude-code", $0) } + codex.map { ("codex", $0) }
-            + gemini.map { ("gemini", $0) } + kiroCLI.map { ("kiro-cli", $0) }
+        antigravity.map { ("antigravity", $0) } + claudeCode.map { ("claude-code", $0) }
+            + codex.map { ("codex", $0) } + gemini.map { ("gemini", $0) }
+            + kiroCLI.map { ("kiro-cli", $0) }
     }
 
     /// The eight keys `AgentEventPayload` encodes — the whitelist, by its wire spelling.

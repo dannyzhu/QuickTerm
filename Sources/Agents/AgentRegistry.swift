@@ -75,6 +75,9 @@ final class AgentRegistry: NoticeSink {
     private var rearmTimers: [UUID: DispatchWorkItem] = [:]
     /// Agents we have already asked about installing hooks for, this launch.
     private var askedThisLaunch: Set<String> = []
+    /// Accepted resume offers waiting to seed their session id onto the resumed agent's first
+    /// status, so quitting again before a new hook fires still captures the exact session id.
+    private var resumedSessions: [UUID: AgentResumeRecord] = [:]
     /// What each pane's program-status records were at the last `programStatusChanged`, with the
     /// source each one speaks under. The store's `onChange` also fires for changes that are not
     /// news (a refreshed foreground group, a new message), so a repeat is found by comparing
@@ -201,6 +204,7 @@ final class AgentRegistry: NoticeSink {
         tombstones.removeAll()
         lastAlarm.removeAll()
         askedThisLaunch.removeAll()
+        resumedSessions.removeAll()
         for timer in rearmTimers.values { timer.cancel() }
         rearmTimers.removeAll()
     }
@@ -250,6 +254,30 @@ final class AgentRegistry: NoticeSink {
 
     // MARK: Applying a signal
 
+    /// Record an accepted resume offer so its session id carries forward onto the resumed agent's
+    /// first status even if the user quits again before another hook fires.
+    func noteAcceptedResume(pane: UUID, record: AgentResumeRecord) {
+        guard let session = record.session, AgentResume.isValidSessionID(session) else { return }
+        resumedSessions[pane] = record
+    }
+
+    private func applyResumedSession(_ status: inout AgentStatus?, pane: UUID, released: Bool) {
+        if released {
+            resumedSessions[pane] = nil
+            return
+        }
+        guard var s = status, let pending = resumedSessions[pane] else { return }
+        if s.agent != pending.agent {
+            resumedSessions[pane] = nil
+            return
+        }
+        if s.sessionID == nil {
+            s.sessionID = pending.session
+            status = s
+        }
+        resumedSessions[pane] = nil
+    }
+
     @discardableResult
     func apply(_ signal: PaneSignal, pane: UUID, origin: NoticeOrigin? = nil) -> AgentApplyOutcome {
         applyDetailed(signal, pane: pane, origin: origin).outcome
@@ -269,10 +297,12 @@ final class AgentRegistry: NoticeSink {
         if case .hook = signal { scanTrigger() }
         if case .processes(let found) = signal { presence[pane] = found }
 
-        guard let (rules, reduction) = reduceAgainstCandidates(signal, pane: pane,
-                                                              current: current, now: now) else {
+        guard let matched = reduceAgainstCandidates(signal, pane: pane,
+                                                    current: current, now: now) else {
             return (AgentApplyOutcome(status: current), .none, false)
         }
+        let rules = matched.0
+        var reduction = matched.1
 
         switch reduction.kind {
         case .none:
@@ -280,6 +310,9 @@ final class AgentRegistry: NoticeSink {
             // scan just confirmed): kept in the registry, never published, so nothing redraws.
             // A `SessionEnd` for a session nobody had heard of lands here too, and still says
             // its stragglers are not news.
+            if !reduction.straggler {
+                applyResumedSession(&reduction.status, pane: pane, released: false)
+            }
             if let status = reduction.status { statuses[pane] = status }
             remember(reduction.released, pane: pane, now: now)
             maybeOfferHookInstall(rules, pane: pane, reduction: reduction)
@@ -289,6 +322,7 @@ final class AgentRegistry: NoticeSink {
             // The hook caught up with the OSC text describing the same prompt. The strip learns
             // the tool name and the better evidence; the alarm already on screen is about this
             // very prompt and is left exactly as it is.
+            applyResumedSession(&reduction.status, pane: pane, released: false)
             writeStatus(reduction.status, pane: pane)
             return (AgentApplyOutcome(status: reduction.status), .evidenceUpgrade, false)
 
@@ -306,6 +340,8 @@ final class AgentRegistry: NoticeSink {
                forecast.resolved == 0, !forecast.refused.isEmpty {
                 return (AgentApplyOutcome(status: current, refused: forecast.refused), .none, false)
             }
+
+            applyResumedSession(&reduction.status, pane: pane, released: reduction.kind == .released)
 
             // A session that ended stays ended for the grace window; a live status written for
             // an agent ends its own tombstone, and only its own — unless the scan wrote it: the
@@ -623,6 +659,7 @@ final class AgentRegistry: NoticeSink {
         presence[pane] = nil
         tombstones[pane] = nil
         lastAlarm[pane] = nil
+        resumedSessions[pane] = nil
         rearmTimers.removeValue(forKey: pane)?.cancel()
         programStatus.paneClosed(pane)
     }
@@ -663,7 +700,7 @@ final class AgentRegistry: NoticeSink {
         // Every map keyed by pane, not just the statuses: a pane that closed right after a
         // release has no status and no notice, and would otherwise keep its tombstone and its
         // last presence for the life of the process.
-        let known = Set(statuses.keys).union(tombstones.keys).union(presence.keys)
+        let known = Set(statuses.keys).union(tombstones.keys).union(presence.keys).union(resumedSessions.keys)
         for pane in known where locator.locate(pane) == nil { paneClosed(pane) }
     }
 
@@ -809,14 +846,17 @@ final class AgentRegistry: NoticeSink {
                                          now: now) {
             return false
         }
-        let reduction = AgentStateReducer.reduce(signal, rules: rules, current: current, now: now)
+        var reduction = AgentStateReducer.reduce(signal, rules: rules, current: current, now: now)
+        applyResumedSession(&reduction.status, pane: pane, released: reduction.kind == .released)
         switch reduction.kind {
         case .none:
             if let status = reduction.status { statuses[pane] = status }
+            maybeOfferHookInstall(rules, pane: pane, reduction: reduction)
         case .annotated, .evidenceUpgrade:
             // A progress step, a new message, or the same state from a better source: the strip
             // redraws (through the band throttle), nobody else hears about it.
             writeStatus(reduction.status, pane: pane, publish: false)
+            maybeOfferHookInstall(rules, pane: pane, reduction: reduction)
         case .changed, .released:
             remember(reduction.released, pane: pane, now: now)
             if reduction.kind == .changed, let status = reduction.status {
@@ -824,6 +864,9 @@ final class AgentRegistry: NoticeSink {
             }
             writeStatus(reduction.status, pane: pane, publish: false)
             emit(reduction.status, pane: pane, released: reduction.kind == .released, before: current)
+            if reduction.kind == .changed {
+                maybeOfferHookInstall(rules, pane: pane, reduction: reduction)
+            }
             rearmTimers.removeValue(forKey: pane)?.cancel()
             DiagnosticLog.shared.note(
                 "agent",
@@ -941,8 +984,12 @@ final class AgentRegistry: NoticeSink {
     /// The first time a pane runs an agent whose hooks are missing, offer to install them —
     /// once per agent per launch, and only for an agent that has an installer at all.
     private func maybeOfferHookInstall(_ rules: AgentRules, pane: UUID, reduction: AgentReduction) {
-        guard reduction.status?.evidence == .process, rules.install != nil,
+        guard let status = reduction.status,
+              status.evidence == .process || status.evidence == .programStatus,
+              status.lastHookAt == nil, status.sessionID == nil,
+              rules.install != nil,
               settings.autoInstallHooks != "never",
+              (settings.autoInstallHooks != "ask" || consent != nil),
               !askedThisLaunch.contains(rules.id),
               !HookInstaller.status(id: rules.id).installed else { return }
         askedThisLaunch.insert(rules.id)

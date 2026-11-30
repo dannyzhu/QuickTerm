@@ -2709,8 +2709,12 @@ extension Ghostty.SurfaceView {
     /// ready (`ResumeOffer.accept`).
     func acceptResumeOffer() {
         guard let offer = resumeOffer else { return }
+        let record = restoredAgentResume
         resumeOffer = nil
         restoredAgentResume = nil
+        if let record, record.session != nil {
+            AgentRegistry.shared.noteAcceptedResume(pane: id, record: record)
+        }
         acceptedResumeOffer = offer
         offer.accept()
     }

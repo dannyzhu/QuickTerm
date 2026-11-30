@@ -203,4 +203,97 @@ final class AgentResumeTests: XCTestCase {
                             statuses: [only.id: status(session: "a1b2c3d4")]) { nil }
         XCTAssertNil(only.agentResumeRecord, "no scan, no proof the agent was still running")
     }
+
+    // MARK: Antigravity resume and idle carry-forward
+
+    private static let antigravity = """
+    id = "antigravity"
+    name = "Antigravity"
+    process = ["agy", "antigravity"]
+
+    [fields]
+    session = "$.session_id"
+
+    [hooks]
+    SessionStart  = "session"
+    PreInvocation = "session"
+
+    [resume]
+    session = ["agy", "--resume", "{session}"]
+    latest  = ["agy", "--continue"]
+    """
+
+    func testAntigravityResumeCommandGeneration() throws {
+        let rules = try AgentRules.parse(Self.antigravity)
+        let uuid = "11111111-1111-4111-8111-111111111111"
+        XCTAssertEqual(AgentResume.command(rules: rules, session: uuid), ["agy", "--resume", uuid])
+        XCTAssertEqual(AgentResume.command(rules: rules, session: nil), ["agy", "--continue"])
+        XCTAssertNil(AgentResume.command(rules: rules, session: "--resume-bad"),
+                     "a leading-dash session id must never reach the resume command")
+    }
+
+    func testAntigravityMultiPaneSameDirectoryKeepsDistinctSessions() {
+        let paneA = UUID(), paneB = UUID()
+        let sessionA = "11111111-1111-4111-8111-111111111111"
+        let sessionB = "22222222-2222-4222-8222-222222222222"
+        let since = Date(timeIntervalSince1970: 1_000)
+        let statusA = AgentStatus(agent: "antigravity", name: "Antigravity", state: .idle,
+                                  since: since, evidence: .programStatus, sessionID: sessionA)
+        let statusB = AgentStatus(agent: "antigravity", name: "Antigravity", state: .idle,
+                                  since: since, evidence: .programStatus, sessionID: sessionB)
+        let records = AgentResume.records(
+            statuses: [paneA: statusA, paneB: statusB],
+            running: [paneA: running("antigravity", pid: 101),
+                      paneB: running("antigravity", pid: 102)],
+            directories: [paneA: "/tmp/shared-workspace", paneB: "/tmp/shared-workspace"])
+        XCTAssertEqual(records, [
+            paneA: AgentResumeRecord(agent: "antigravity", session: sessionA),
+            paneB: AgentResumeRecord(agent: "antigravity", session: sessionB),
+        ])
+    }
+
+    func testNoteAcceptedResumeSeedsSessionIDAcrossIdleRestart() throws {
+        let appDelegate = try XCTUnwrap(NSApp.delegate as? AppDelegate)
+        let host = try XCTUnwrap(appDelegate.screens.primary)
+        let surface = try pane()
+        surface.pwd = "/tmp/shared-workspace"
+
+        let locator = NoticeLocatorStub()
+        locator.entries[surface.id] = .init(
+            pane: surface, controller: host, workspace: 0,
+            activity: PaneActivity(appActive: false, screenKey: false,
+                                   workspaceVisible: false, focused: false))
+
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let center = NoticeCenter(locator: locator, clock: { now })
+        let programs = ProgramStatusStore(clock: { now })
+        let registry = AgentRegistry(
+            rules: [try AgentRules.parse(Self.antigravity)],
+            center: center, locator: locator, programStatus: programs, clock: { now })
+        registry.settings.enabled = ["antigravity"]
+        registry.listenToProgramStatus()
+
+        let sessionID = "11111111-1111-4111-8111-111111111111"
+        registry.noteAcceptedResume(
+            pane: surface.id,
+            record: AgentResumeRecord(agent: "antigravity", session: sessionID))
+
+        programs.receive(
+            ProgramStatusReport(state: .idle, kind: nil, progress: nil, id: [],
+                                app: "antigravity", title: nil, message: nil),
+            pane: surface.id, foregroundGroup: 100)
+
+        let seeded = try XCTUnwrap(registry.status(pane: surface.id))
+        XCTAssertEqual(seeded.agent, "antigravity")
+        XCTAssertEqual(seeded.state, .idle)
+        XCTAssertEqual(seeded.evidence, .programStatus)
+        XCTAssertEqual(seeded.sessionID, sessionID)
+
+        AgentResume.capture(into: [surface], enabled: true, statuses: registry.allStatuses) {
+            ProcessScan.Result(byPane: [surface.id: self.running("antigravity")])
+        }
+        XCTAssertEqual(surface.agentResumeRecord,
+                       AgentResumeRecord(agent: "antigravity", session: sessionID),
+                       "a second quit before any new prompt still captures the exact resumed session")
+    }
 }

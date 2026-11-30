@@ -149,6 +149,7 @@ enum HookInstaller {
         let (rules, install) = try installable(id)
         let url = try required(configURL(for: rules, configDir: configDir), id: id)
         let detailTier = AgentRegistry.shared.settings.hookDetail
+        let effectiveTier = effectiveDetailTier(detailTier, for: install)
         let command = try commandString(agent: rules.id, configDir: configDir)
         let editor = HookConfigEditor(url: url, shape: .of(install.shape), command: command)
 
@@ -160,15 +161,17 @@ enum HookInstaller {
         let current = FileManager.default.contents(atPath: HookConfigEditor.resolvingLink(url).path)
 
         // The tier can be right while the file is still wrong: the app moved and the command
-        // string now names a path that is gone, or the script itself was never written. Saying
-        // "lifecycle -> lifecycle" there would report `changed: false` for a run that has work to
-        // do, so the reason is spelled into `from` and the diff stays honest.
-        let scriptStale = HookScript.status(path: scriptPath(configDir: configDir)).bakedBinary
-            != HookScript.bundledBinary
-        if from == detailTier, next != current || scriptStale {
-            from = scriptStale ? "\(detailTier), script stale" : "\(detailTier), entries stale"
+        // string now names a path that is gone, the script itself was never written, or the
+        // script is an older version. Saying "lifecycle -> lifecycle" there would report
+        // `changed: false` for a run that has work to do, so the reason is spelled into `from`
+        // and the diff stays honest.
+        let scriptStatus = HookScript.status(path: scriptPath(configDir: configDir))
+        let scriptStale = scriptStatus.bakedBinary != HookScript.bundledBinary
+            || (scriptStatus.exists && !scriptStatus.ok)
+        if from == effectiveTier, next != current || scriptStale {
+            from = scriptStale ? "\(effectiveTier), script stale" : "\(effectiveTier), entries stale"
         }
-        return HookChange(agent: rules.id, from: from, to: detailTier, configPath: url.path)
+        return HookChange(agent: rules.id, from: from, to: effectiveTier, configPath: url.path)
     }
 
     /// What `uninstall` would change.
@@ -260,7 +263,9 @@ enum HookInstaller {
             // would also cover a script baked with another build's path, and rewriting *that*
             // without being asked is precisely what the self-heal rule forbids.
             let current = status(id: id, configDir: configDir)
-            guard current.installed, let detail = current.detail, detail != tier else { continue }
+            guard current.installed, let detail = current.detail,
+                  let install = AgentRegistry.shared.rules[id]?.install,
+                  detail != effectiveDetailTier(tier, for: install) else { continue }
             guard let applied = try? perform(id: id, configDir: configDir, repointScript: false)
             else { continue }
             out.append(applied)
@@ -352,6 +357,12 @@ enum HookInstaller {
             throw ControlErrorBody(.badRequest, "\(id) has no config file to write")
         }
         return url
+    }
+
+    /// Rules with no tool-tier events (such as Antigravity, whose hooks only capture session IDs)
+    /// always install the lifecycle tier even when `[agents] hook-detail = "tools"`.
+    private static func effectiveDetailTier(_ tier: String, for install: AgentRules.Install) -> String {
+        install.tools.isEmpty ? "lifecycle" : tier
     }
 
     /// Which tier a set of installed events adds up to. `mixed` is the honest answer for anything

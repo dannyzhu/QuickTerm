@@ -35,7 +35,14 @@ enum HookScript {
     /// Written as the second line and read back by the launch self-heal. Bump it (v2, …) only
     /// together with a rewrite rule: a script without a marker we recognise is somebody else's
     /// file and is never overwritten.
-    static let versionMarker = "# quickterm-hook-script v1"
+    static let versionMarker = "# quickterm-hook-script v2"
+
+    /// Version markers we recognise as QuickTerm's own script (current first, older versions kept
+    /// so `bakedBinary(in:)` and `healIfStale` can still identify and upgrade them in place).
+    private static let acceptedVersionMarkers = [
+        "# quickterm-hook-script v2",
+        "# quickterm-hook-script v1",
+    ]
 
     // MARK: The text
 
@@ -57,6 +64,7 @@ enum HookScript {
         # a path taken from the environment would let a project .envrc, `nix develop` or a Makefile
         # choose which binary runs on every prompt. Never read QUICKTERM_BIN here.
         QT_BIN=\(quoted)
+        [ "${1:-}" = "antigravity" ] && printf '{}\\n'
         [ -n "${QUICKTERM_SOCKET:-}" ] && [ -n "${QUICKTERM_PANE:-}" ] && [ -n "${QUICKTERM_PANE_TOKEN:-}" ] || exit 0
         [ -x "$QT_BIN" ] || exit 0
         "$QT_BIN" agent-event --agent "$1" </dev/stdin >/dev/null 2>&1
@@ -90,9 +98,15 @@ enum HookScript {
     /// is true, and means `hooks uninstall` cleans up after them too.
     static func isOurs(command: String) -> Bool { command.contains(marker) }
 
+    /// Whether `text` carries the current script version marker rather than an older version we
+    /// still recognise.
+    static func isCurrentVersion(in text: String) -> Bool {
+        text.contains(versionMarker)
+    }
+
     /// The binary baked into an existing script, or nil when the file is not one of ours.
     static func bakedBinary(in text: String) -> String? {
-        guard text.contains(versionMarker) else { return nil }
+        guard acceptedVersionMarkers.contains(where: text.contains) else { return nil }
         for line in text.split(separator: "\n", omittingEmptySubsequences: false)
         where line.hasPrefix("QT_BIN='") && line.hasSuffix("'") {
             return String(line.dropFirst("QT_BIN='".count).dropLast())
@@ -151,15 +165,18 @@ enum HookScript {
         let baked = bakedBinary(in: text)
         let bakedExists = baked.map { FileManager.default.isExecutableFile(atPath: $0) } ?? false
         // `ok` is the whole question a user has: will the next hook actually report anything?
-        // Ours, executable, not a link, and pointing at a binary that is still there.
-        let ok = !link && baked != nil && bakedExists && isExecutable(path)
+        // Ours, current version, executable, not a link, and pointing at a binary that is still there.
+        let ok = !link && baked != nil && bakedExists && isExecutable(path) && isCurrentVersion(in: text)
         return HookScriptStatus(path: path, exists: true, isSymlink: link, bakedBinary: baked,
                                 bakedBinaryExists: bakedExists, ok: ok)
     }
 
-    /// **The launch self-heal** (plan §2.6). Rewrite the baked path only when the script is there,
-    /// is ours, and the binary it names has *gone* — an app moved to the Trash, a `/Applications`
-    /// copy replaced by a Homebrew cask, a DerivedData build deleted.
+    /// **The launch self-heal** (plan §2.6). Rewrite the script only when it is there, is ours, and
+    /// either:
+    /// - the binary it names has *gone* (an app moved to the Trash, a `/Applications` copy replaced
+    ///   by a Homebrew cask, a DerivedData build deleted) and differs from `binary`, or
+    /// - the script is not `ok` (e.g. an older v1 script) and already has `binary` baked in
+    ///   (upgraded in place for the same copy).
     ///
     /// Deliberately **not** "rewrite whenever a different build is running": a developer's Debug
     /// build starting up must not repoint the hooks of the user's installed QuickTerm, which is
@@ -168,12 +185,18 @@ enum HookScript {
     @discardableResult
     static func healIfStale(path: String, binary: String) -> Bool {
         let current = status(path: path)
-        guard current.exists, !current.isSymlink, let baked = current.bakedBinary,
-              !current.bakedBinaryExists, baked != binary else { return false }
+        guard current.exists, !current.isSymlink, let baked = current.bakedBinary else { return false }
+        let repoint = !current.bakedBinaryExists && baked != binary
+        let upgrade = !current.ok && baked == binary
+        guard repoint || upgrade else { return false }
         do {
             let changed = try write(to: path, binary: binary)
             if changed {
-                logger.notice("hook script repointed: \(baked, privacy: .public) is gone, now \(binary, privacy: .public)")
+                if repoint {
+                    logger.notice("hook script repointed: \(baked, privacy: .public) is gone, now \(binary, privacy: .public)")
+                } else {
+                    logger.notice("hook script upgraded in place for \(binary, privacy: .public)")
+                }
             }
             return changed
         } catch {

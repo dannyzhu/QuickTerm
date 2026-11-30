@@ -236,7 +236,7 @@ final class AgentRulesTests: XCTestCase {
         XCTAssertEqual(result.rules.map(\.id),
                        ["antigravity", "claude-code", "codex", "gemini", "kiro-cli"])
         XCTAssertEqual(result.rules.filter { $0.install != nil }.map(\.id),
-                       ["claude-code", "codex", "gemini", "kiro-cli"])
+                       ["antigravity", "claude-code", "codex", "gemini", "kiro-cli"])
         for rules in result.rules {
             XCTAssertFalse(rules.name.isEmpty)
             XCTAssertFalse(rules.process.isEmpty, "\(rules.id) names no process")
@@ -259,8 +259,8 @@ final class AgentRulesTests: XCTestCase {
         XCTAssertEqual(byID["claude-code"]?.processPath, ["/.local/share/claude/versions/"])
     }
 
-    /// Antigravity CLI (`agy` / `antigravity`): native OSC 7501 (`app=antigravity`) and process
-    /// presence, with no QuickTerm hook installer.
+    /// Antigravity CLI (`agy` / `antigravity`): native OSC 7501 (`app=antigravity`) for live
+    /// state, session-only hooks to capture `conversationId`, and both resume forms.
     func testAntigravityRuleFileLoads() throws {
         let result = AgentRulesLoader.load(userDirectory: nil)
         let byID = Dictionary(uniqueKeysWithValues: result.rules.map { ($0.id, $0) })
@@ -268,16 +268,39 @@ final class AgentRulesTests: XCTestCase {
         XCTAssertEqual(antigravity.name, "Antigravity")
         XCTAssertEqual(antigravity.process, ["agy", "antigravity"])
         XCTAssertTrue(antigravity.processPath.isEmpty)
-        XCTAssertTrue(antigravity.hooks.isEmpty)
+        XCTAssertEqual(antigravity.fields.session, [AgentFieldPath(head: "session_id", sub: nil)])
+        XCTAssertEqual(antigravity.hooks, [
+            "SessionStart": .plain(.session),
+            "PreInvocation": .plain(.session),
+        ])
         XCTAssertTrue(antigravity.notifications.isEmpty)
-        XCTAssertNil(antigravity.install)
-        XCTAssertNil(antigravity.resume)
+        let install = try XCTUnwrap(antigravity.install)
+        XCTAssertEqual(install.shape, .antigravity)
+        XCTAssertEqual(install.config, "~/.gemini/config/hooks.json")
+        XCTAssertEqual(install.lifecycle, ["SessionStart", "PreInvocation"])
+        XCTAssertTrue(install.tools.isEmpty)
+        XCTAssertEqual(antigravity.resume?.session, ["agy", "--resume", "{session}"])
+        XCTAssertEqual(antigravity.resume?.latest, ["agy", "--continue"])
         XCTAssertTrue(AgentSettings().isEnabled("antigravity"))
         XCTAssertTrue(ConfigStore.Settings().agentsEnabled.contains("antigravity"))
         for app in ["antigravity", "agy"] {
             let report = ProgramStatusReport(state: .working, kind: nil, progress: nil,
                                              id: [], app: app, title: nil, message: nil)
             XCTAssertEqual(ProgramStatusMapper.owner(of: report, rules: byID), "antigravity")
+        }
+    }
+
+    /// `[notifications]` carries only title/body text and no session id, so `= "session"` is
+    /// rejected at load time.
+    func testNotificationsRejectSessionTag() {
+        let text = Self.sample.replacingOccurrences(
+            of: "\"Demo finished\"              = \"done\"",
+            with: "\"Demo finished\"              = \"session\"")
+        XCTAssertThrowsError(try AgentRules.parse(text)) { error in
+            XCTAssertEqual(
+                error as? AgentRulesError,
+                .invalid(key: "[notifications] Demo finished",
+                         reason: "a notification carries no session id"))
         }
     }
 

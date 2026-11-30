@@ -77,15 +77,17 @@ struct AgentEventPayload: Codable, Equatable {
         let clipped = data.count > maxStdinBytes ? data.prefix(maxStdinBytes) : data[...]
         guard let any = try? JSONSerialization.jsonObject(with: Data(clipped)),
               let object = any as? [String: Any] else { return nil }
-        guard let event = clamp(object["hook_event_name"]), !event.isEmpty else { return nil }
+        guard let event = clamp(object["hook_event_name"] ?? object["hookEventName"]),
+              !event.isEmpty else { return nil }
+        let toolCall = object["toolCall"] as? [String: Any]
         return AgentEventPayload(
             hookEventName: event,
-            notificationType: clampOptional(object["notification_type"]),
-            sessionID: clampOptional(object["session_id"]),
-            toolName: clampOptional(object["tool_name"]),
-            errorType: clampOptional(object["error_type"]),
+            notificationType: clampOptional(object["notification_type"] ?? object["notificationType"]),
+            sessionID: clampOptional(object["session_id"] ?? object["conversationId"] ?? object["sessionId"]),
+            toolName: clampOptional(object["tool_name"] ?? object["toolName"] ?? toolCall?["name"]),
+            errorType: clampOptional(object["error_type"] ?? object["errorType"]),
             message: clampOptional(object["message"]),
-            toolInput: reduceObject(object["tool_input"]),
+            toolInput: reduceObject(object["tool_input"] ?? toolCall?["args"]),
             details: reduceObject(object["details"]))
     }
 

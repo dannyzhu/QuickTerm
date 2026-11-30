@@ -42,12 +42,23 @@ struct HookConfigEditor {
                 .badRequest, "\(url.path) is not a JSON object, so QuickTerm will not edit it",
                 hint: "Fix or move the file and run quickterm hooks install again — nothing was written.")
         }
-        // A flat file whose `hooks` is not a list is not the shape we know how to edit, and
-        // replacing it with one would throw the user's hooks away.
-        if shape.layout == .flat, let hooks = object["hooks"], !(hooks is [Any]) {
-            throw ControlErrorBody(
-                .badRequest, "\(url.path) has a hooks value that is not a list, so QuickTerm will not edit it",
-                hint: "Fix or move the file and run quickterm hooks install again — nothing was written.")
+        switch shape.layout {
+        case .flat:
+            // A flat file whose `hooks` is not a list is not the shape we know how to edit, and
+            // replacing it with one would throw the user's hooks away.
+            if let hooks = object["hooks"], !(hooks is [Any]) {
+                throw ControlErrorBody(
+                    .badRequest, "\(url.path) has a hooks value that is not a list, so QuickTerm will not edit it",
+                    hint: "Fix or move the file and run quickterm hooks install again — nothing was written.")
+            }
+        case .namedBlock(let blockName):
+            if let existing = object[blockName], !(existing is [String: Any]) {
+                throw ControlErrorBody(
+                    .badRequest, "\(url.path) has a \(blockName) value that is not an object, so QuickTerm will not edit it",
+                    hint: "Fix or move the file and run quickterm hooks install again — nothing was written.")
+            }
+        case .grouped:
+            break
         }
         return object
     }
@@ -56,19 +67,30 @@ struct HookConfigEditor {
     /// rule file's own order, so `hooks status` reads the way the rule file reads.
     func ownedEvents(in root: [String: Any]) -> Set<String> {
         var out: Set<String> = []
-        if shape.layout == .flat {
+        switch shape.layout {
+        case .flat:
             for entry in root["hooks"] as? [Any] ?? [] where Self.isOursFlat(entry) {
                 if let trigger = (entry as? [String: Any])?["trigger"] as? String { out.insert(trigger) }
             }
             return out
-        }
-        for (event, value) in root["hooks"] as? [String: Any] ?? [:] {
-            for group in value as? [Any] ?? [] {
-                let entries = (group as? [String: Any])?["hooks"] as? [Any] ?? []
-                if entries.contains(where: Self.isOurs) { out.insert(event) }
+        case .namedBlock:
+            for (_, blockAny) in root {
+                guard let block = blockAny as? [String: Any] else { continue }
+                for (event, value) in block where event != "enabled" {
+                    guard let items = value as? [Any] else { continue }
+                    if Self.holdsOursNamedBlock(items) { out.insert(event) }
+                }
             }
+            return out
+        case .grouped:
+            for (event, value) in root["hooks"] as? [String: Any] ?? [:] {
+                for group in value as? [Any] ?? [] {
+                    let entries = (group as? [String: Any])?["hooks"] as? [Any] ?? []
+                    if entries.contains(where: Self.isOurs) { out.insert(event) }
+                }
+            }
+            return out
         }
-        return out
     }
 
     private static func isOurs(_ entry: Any) -> Bool {
@@ -92,7 +114,14 @@ struct HookConfigEditor {
     /// second copy. An event of the other tier loses ours, which is what makes
     /// `tools` -> `lifecycle` actually take the tool hooks away.
     func installing(events: [String], into root: [String: Any]) -> [String: Any] {
-        if shape.layout == .flat { return installingFlat(events: events, into: root) }
+        switch shape.layout {
+        case .flat:
+            return installingFlat(events: events, into: root)
+        case .namedBlock(let blockName):
+            return installingNamedBlock(blockName: blockName, events: events, into: root)
+        case .grouped:
+            break
+        }
         var root = root
         var hooks = root["hooks"] as? [String: Any] ?? [:]
         let wanted = Set(events)
@@ -188,31 +217,205 @@ struct HookConfigEditor {
         return root
     }
 
+    /// The named-block form of `installing` (Antigravity's `~/.gemini/config/hooks.json`).
+    ///
+    /// Top-level keys are named hook blocks (`"quickterm": { "<Event>": [...] }`). Every other
+    /// top-level user block is preserved (stripping only stray entries carrying our marker, and
+    /// dropping a block only if it held nothing else). Inside `blockName`, non-tool events hold
+    /// flat handler arrays (`[entry]`) while `PreToolUse` and `PostToolUse` hold matcher groups
+    /// (`[{"matcher": "*", "hooks": [entry]}]`).
+    private func installingNamedBlock(blockName: String, events: [String], into root: [String: Any]) -> [String: Any] {
+        var root = root
+        for (key, value) in root where key != blockName {
+            guard let other = value as? [String: Any] else { continue }
+            let (left, removed) = Self.strippedBlock(other)
+            if removed {
+                if left.isEmpty {
+                    root.removeValue(forKey: key)
+                } else {
+                    root[key] = left
+                }
+            }
+        }
+
+        var block = root[blockName] as? [String: Any] ?? [:]
+        let wanted = Set(events)
+        let fresh = shape.entry(command: command)
+
+        for (event, value) in block where event != "enabled" {
+            guard let items = value as? [Any] else { continue }
+            if wanted.contains(event) {
+                block[event] = Self.isNamedBlockToolEvent(event)
+                    ? Self.replacingNamedBlockTool(items, with: fresh)
+                    : Self.replacingNamedBlockFlat(items, with: fresh)
+            } else if Self.holdsOursNamedBlock(items) {
+                let left = Self.strippedNamedBlock(items)
+                if left.isEmpty {
+                    block.removeValue(forKey: event)
+                } else {
+                    block[event] = left
+                }
+            }
+        }
+        for event in events {
+            var items = block[event] as? [Any] ?? []
+            if !Self.holdsOursNamedBlock(items) {
+                if Self.isNamedBlockToolEvent(event) {
+                    items.append(["matcher": "*", "hooks": [fresh]] as [String: Any])
+                } else {
+                    items.append(fresh)
+                }
+            }
+            block[event] = items
+        }
+        if block.isEmpty {
+            root.removeValue(forKey: blockName)
+        } else {
+            root[blockName] = block
+        }
+        return root
+    }
+
     /// Ours removed from every event; the user's own entries, groups and events untouched.
     func uninstalling(from root: [String: Any]) -> [String: Any] {
-        if shape.layout == .flat {
+        switch shape.layout {
+        case .flat:
             var root = root
             guard let hooks = root["hooks"] as? [Any] else { return root }
             root["hooks"] = hooks.filter { !Self.isOursFlat($0) }
             return root
-        }
-        var root = root
-        guard var hooks = root["hooks"] as? [String: Any] else { return root }
-        for (event, value) in hooks {
-            guard let groups = value as? [Any] else { continue }
-            let left = Self.stripped(groups)
-            if left.isEmpty {
-                hooks.removeValue(forKey: event)
+        case .namedBlock:
+            var root = root
+            for (key, value) in root {
+                guard let block = value as? [String: Any] else { continue }
+                let (left, removed) = Self.strippedBlock(block)
+                if removed {
+                    if left.isEmpty {
+                        root.removeValue(forKey: key)
+                    } else {
+                        root[key] = left
+                    }
+                }
+            }
+            return root
+        case .grouped:
+            var root = root
+            guard var hooks = root["hooks"] as? [String: Any] else { return root }
+            for (event, value) in hooks {
+                guard let groups = value as? [Any] else { continue }
+                let left = Self.stripped(groups)
+                if left.isEmpty {
+                    hooks.removeValue(forKey: event)
+                } else {
+                    hooks[event] = left
+                }
+            }
+            if hooks.isEmpty {
+                root.removeValue(forKey: "hooks")
             } else {
-                hooks[event] = left
+                root["hooks"] = hooks
+            }
+            return root
+        }
+    }
+
+    private static func isNamedBlockToolEvent(_ event: String) -> Bool {
+        event == "PreToolUse" || event == "PostToolUse"
+    }
+
+    private static func holdsOursNamedBlock(_ items: [Any]) -> Bool {
+        items.contains { item in
+            if isOurs(item) { return true }
+            return ((item as? [String: Any])?["hooks"] as? [Any] ?? []).contains(where: isOurs)
+        }
+    }
+
+    private static func replacingNamedBlockFlat(_ items: [Any], with fresh: [String: Any]) -> [Any] {
+        var out: [Any] = []
+        var replaced = false
+        for item in items {
+            if isOurs(item) {
+                if !replaced {
+                    out.append(fresh)
+                    replaced = true
+                }
+                continue
+            }
+            if var group = item as? [String: Any], let entries = group["hooks"] as? [Any] {
+                let left = entries.filter { !isOurs($0) }
+                if left.count == entries.count {
+                    out.append(group)
+                } else if !left.isEmpty {
+                    group["hooks"] = left
+                    out.append(group)
+                }
+                continue
+            }
+            out.append(item)
+        }
+        return out
+    }
+
+    private static func replacingNamedBlockTool(_ items: [Any], with fresh: [String: Any]) -> [Any] {
+        var out: [Any] = []
+        var replaced = false
+        for item in items {
+            if isOurs(item) { continue }
+            guard var group = item as? [String: Any], let entries = group["hooks"] as? [Any],
+                  entries.contains(where: isOurs) else {
+                out.append(item)
+                continue
+            }
+            var left: [Any] = []
+            for entry in entries {
+                guard isOurs(entry) else {
+                    left.append(entry)
+                    continue
+                }
+                if !replaced {
+                    left.append(fresh)
+                    replaced = true
+                }
+            }
+            if left.isEmpty { continue }
+            group["hooks"] = left
+            out.append(group)
+        }
+        return out
+    }
+
+    private static func strippedNamedBlock(_ items: [Any]) -> [Any] {
+        var out: [Any] = []
+        for item in items {
+            if isOurs(item) { continue }
+            guard var group = item as? [String: Any], let entries = group["hooks"] as? [Any],
+                  entries.contains(where: isOurs) else {
+                out.append(item)
+                continue
+            }
+            let left = entries.filter { !isOurs($0) }
+            if !left.isEmpty {
+                group["hooks"] = left
+                out.append(group)
             }
         }
-        if hooks.isEmpty {
-            root.removeValue(forKey: "hooks")
-        } else {
-            root["hooks"] = hooks
+        return out
+    }
+
+    private static func strippedBlock(_ block: [String: Any]) -> (block: [String: Any], removedAny: Bool) {
+        var block = block
+        var removedAny = false
+        for (event, value) in block where event != "enabled" {
+            guard let items = value as? [Any], holdsOursNamedBlock(items) else { continue }
+            removedAny = true
+            let left = strippedNamedBlock(items)
+            if left.isEmpty {
+                block.removeValue(forKey: event)
+            } else {
+                block[event] = left
+            }
         }
-        return root
+        return (block, removedAny)
     }
 
     /// One event's groups with our entries taken out, and any group that held nothing but ours

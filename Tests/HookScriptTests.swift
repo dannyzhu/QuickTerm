@@ -134,6 +134,44 @@ final class HookScriptTests: XCTestCase {
                        "#!/bin/sh\n# somebody else\nexit 0\n")
     }
 
+    func testV1ScriptIsRecognizedMarkedNotOKAndHealedInPlaceOnlyForSameBinary() throws {
+        let present = try stub(exit: 0)
+        let v1 = """
+        #!/bin/sh
+        # quickterm-hook-script v1
+        QT_BIN='\(present)'
+        [ -n "${QUICKTERM_SOCKET:-}" ] && [ -n "${QUICKTERM_PANE:-}" ] && [ -n "${QUICKTERM_PANE_TOKEN:-}" ] || exit 0
+        [ -x "$QT_BIN" ] || exit 0
+        "$QT_BIN" agent-event --agent "$1" </dev/stdin >/dev/null 2>&1
+        exit 0
+
+        """
+        try Data(v1.utf8).write(to: URL(fileURLWithPath: scriptPath))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptPath)
+
+        XCTAssertEqual(HookScript.bakedBinary(in: v1), present)
+        XCTAssertFalse(HookScript.isCurrentVersion(in: v1))
+
+        let status = HookScript.status(path: scriptPath)
+        XCTAssertTrue(status.exists)
+        XCTAssertEqual(status.bakedBinary, present)
+        XCTAssertTrue(status.bakedBinaryExists)
+        XCTAssertFalse(status.ok, "a v1 script must report ok == false so launch self-heal and install upgrade it")
+
+        // A different build must not repoint a v1 script whose baked binary still exists.
+        XCTAssertFalse(HookScript.healIfStale(path: scriptPath,
+                                              binary: "/Applications/QuickTerm.app/Contents/SharedSupport/quickterm"))
+        XCTAssertEqual(try String(contentsOfFile: scriptPath, encoding: .utf8), v1)
+
+        // The matching copy upgrades v1 -> v2 in place, once.
+        XCTAssertTrue(HookScript.healIfStale(path: scriptPath, binary: present))
+        let upgraded = try String(contentsOfFile: scriptPath, encoding: .utf8)
+        XCTAssertTrue(HookScript.isCurrentVersion(in: upgraded))
+        XCTAssertEqual(HookScript.bakedBinary(in: upgraded), present)
+        XCTAssertTrue(HookScript.status(path: scriptPath).ok)
+        XCTAssertFalse(HookScript.healIfStale(path: scriptPath, binary: present))
+    }
+
     // MARK: Running it (the contract that matters)
 
     /// No QuickTerm in the environment: the hook is a no-op, immediately. This is what makes the
@@ -177,6 +215,41 @@ final class HookScriptTests: XCTestCase {
         XCTAssertTrue(log.contains("bytes=4096"), log)
     }
 
+    func testAntigravityEmitsEmptyJSONWithAndWithoutQuickTermWhileOthersEmitNothing() throws {
+        try HookScript.write(to: scriptPath, binary: try stub(exit: 0))
+
+        // Outside QuickTerm (no QUICKTERM_SOCKET): antigravity still receives `{}\n` and exits 0,
+        // without spawning the CLI; claude-code emits 0 bytes.
+        let agyOutside = try run(environment: [:], agent: "antigravity")
+        XCTAssertEqual(agyOutside.status, 0)
+        XCTAssertEqual(agyOutside.stdout, "{}\n")
+        XCTAssertEqual(agyOutside.stderr, "")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stubLog.path),
+                       "the CLI must not be spawned outside QuickTerm")
+
+        let claudeOutside = try run(environment: [:], agent: "claude-code")
+        XCTAssertEqual(claudeOutside.status, 0)
+        XCTAssertEqual(claudeOutside.stdout, "")
+        XCTAssertEqual(claudeOutside.stderr, "")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stubLog.path))
+
+        // Inside QuickTerm (with QUICKTERM_SOCKET): antigravity still outputs exact `{}\n` while
+        // forwarding stdin to the CLI; claude-code outputs 0 bytes.
+        let agyInside = try run(environment: paneEnvironment, agent: "antigravity", stdin: #"{"hookEventName":"SessionStart"}"#)
+        XCTAssertEqual(agyInside.status, 0)
+        XCTAssertEqual(agyInside.stdout, "{}\n")
+        XCTAssertEqual(agyInside.stderr, "")
+
+        let claudeInside = try run(environment: paneEnvironment, agent: "claude-code", stdin: "{}")
+        XCTAssertEqual(claudeInside.status, 0)
+        XCTAssertEqual(claudeInside.stdout, "")
+        XCTAssertEqual(claudeInside.stderr, "")
+
+        let log = try String(contentsOf: stubLog, encoding: .utf8)
+        XCTAssertTrue(log.contains("agent-event --agent antigravity"), log)
+        XCTAssertTrue(log.contains("agent-event --agent claude-code"), log)
+    }
+
     // MARK: Helpers
 
     private var stubLog: URL { root.appendingPathComponent("stub.log") }
@@ -202,11 +275,11 @@ final class HookScriptTests: XCTestCase {
         return path
     }
 
-    private func run(environment: [String: String], stdin: String = "{}")
+    private func run(environment: [String: String], agent: String = "claude-code", stdin: String = "{}")
         throws -> (status: Int32, stdout: String, stderr: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = [scriptPath, "claude-code"]
+        process.arguments = [scriptPath, agent]
         process.environment = environment
         let out = Pipe(), err = Pipe(), input = Pipe()
         process.standardOutput = out

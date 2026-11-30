@@ -6,18 +6,22 @@ import Foundation
 /// array of *matcher groups*, each group holding a `hooks` array of entries — and differ only in
 /// the details of one entry. kiro-cli (V3 engine) keeps a **flat** list instead: a standalone file
 /// in `~/.kiro/hooks/` holding `{"version": "v1", "hooks": [{name, trigger, action, timeout}]}`,
-/// one entry per trigger. Those differences are data, kept here, so that another agent is a rule
-/// file plus one case, and a correction to Codex's key set is one value changed rather than a
-/// branch hunted through an editor.
+/// one entry per trigger. Antigravity keeps top-level **named blocks** in
+/// `~/.gemini/config/hooks.json` (`{"quickterm": {"<Event>": [...]}}`), with flat handler arrays
+/// for lifecycle events and matcher groups for tool events. Those differences are data, kept here,
+/// so that another agent is a rule file plus one case, and a correction to Codex's key set is one
+/// value changed rather than a branch hunted through an editor.
 ///
-/// Written **without a matcher**, always: a matcher would mean "only for these tools", and the
-/// whole point of a state hook is to hear about all of them.
+/// Written **without a matcher** for grouped/flat layouts, always: a matcher would mean "only for
+/// these tools", and the whole point of a state hook is to hear about all of them.
 struct HookConfigShape: Equatable {
     enum Layout: Equatable {
         /// `hooks.<Event>` -> `[{matcher?, hooks: [entry]}]` (Claude Code, Codex, Gemini).
         case grouped
         /// `hooks` -> `[{name, trigger: <Event>, action: {type, command}, timeout}]` (kiro-cli).
         case flat
+        /// `<blockName>.<Event>` -> `[entry]` or `[{matcher, hooks: [entry]}]` for tool events (Antigravity).
+        case namedBlock(String)
     }
 
     var layout: Layout = .grouped
@@ -27,14 +31,16 @@ struct HookConfigShape: Equatable {
     /// nor Gemini documents the key, and an unknown key can fail a settings file's validation, so
     /// it is written for Claude Code alone.
     var isAsync: Bool
-    /// Gemini's and kiro-cli's schemas document a `name` on a hook object; Claude Code's and
-    /// Codex's do not.
+    /// Gemini's and kiro-cli's schemas document a `name` on a hook object; Claude Code's, Codex's
+    /// and Antigravity's do not.
     var entryName: String?
-    /// Claude Code, Codex and kiro-cli count seconds, Gemini counts milliseconds. Same five seconds.
+    /// Claude Code, Codex, Antigravity and kiro-cli count seconds, Gemini counts milliseconds. Same five seconds.
     var timeout: Int
 
     static func of(_ shape: AgentRules.Shape) -> HookConfigShape {
         switch shape {
+        case .antigravity:
+            return HookConfigShape(layout: .namedBlock("quickterm"), isAsync: false, entryName: nil, timeout: 5)
         case .claude: return HookConfigShape(isAsync: true, entryName: nil, timeout: 5)
         case .codex: return HookConfigShape(isAsync: false, entryName: nil, timeout: 5)
         case .gemini: return HookConfigShape(isAsync: false, entryName: "quickterm", timeout: 5000)

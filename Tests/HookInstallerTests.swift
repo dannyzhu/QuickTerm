@@ -48,17 +48,17 @@ final class HookInstallerTests: XCTestCase {
     /// for both tiers. The comparison is against a document built here from the plan's table, so a
     /// change to the entry shape has to be made in two places on purpose.
     func testInstallWritesExactlyTheEventsOfTheTierForEveryShape() throws {
-        for id in ["claude-code", "codex", "gemini", "kiro-cli"] {
+        for id in ["antigravity", "claude-code", "codex", "gemini", "kiro-cli"] {
             for tier in ["lifecycle", "tools"] {
                 let directory = try scratch("\(id)-\(tier)")
                 AgentRegistry.shared.settings.hookDetail = tier
-                let change = try HookInstaller.install(id: id, configDir: directory)
-                XCTAssertEqual(change.from, "absent")
-                XCTAssertEqual(change.to, tier)
-                XCTAssertTrue(change.changed)
-
                 let rules = try XCTUnwrap(AgentRegistry.shared.rules[id])
                 let install = try XCTUnwrap(rules.install)
+                let change = try HookInstaller.install(id: id, configDir: directory)
+                XCTAssertEqual(change.from, "absent")
+                XCTAssertEqual(change.to, install.tools.isEmpty ? "lifecycle" : tier)
+                XCTAssertTrue(change.changed)
+
                 let url = try XCTUnwrap(HookInstaller.configURL(for: rules, configDir: directory))
                 assertUnderRoot(url.path)
                 XCTAssertEqual(url.lastPathComponent, (install.config as NSString).lastPathComponent)
@@ -305,6 +305,159 @@ final class HookInstallerTests: XCTestCase {
         XCTAssertThrowsError(try HookInstaller.uninstall(id: "kiro-cli", configDir: directory))
         XCTAssertThrowsError(try HookInstaller.install(id: "kiro-cli", configDir: directory))
         XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), "[1, 2]")
+    }
+
+    // MARK: antigravity: top-level named hook blocks
+
+    /// Antigravity keeps top-level named hook blocks (`"quickterm": { "<Event>": [...] }`).
+    /// Other top-level blocks such as `"lint-checker"` survive install and uninstall intact, and
+    /// uninstall removes the `"quickterm"` block when empty without deleting the file itself.
+    func testAntigravityPreservesUserTopLevelBlocksAcrossInstallAndUninstall() throws {
+        let directory = try scratch("antigravity-preserve")
+        let path = configPath("antigravity", in: directory)
+        assertUnderRoot(path)
+        let original: [String: Any] = [
+            "lint-checker": [
+                "enabled": true,
+                "PostToolUse": [
+                    ["matcher": "Write",
+                     "hooks": [["type": "command", "command": "/usr/local/bin/lint.sh", "timeout": 10]]],
+                ],
+                "SessionStart": [
+                    ["type": "command", "command": "/usr/local/bin/init.sh", "timeout": 5],
+                ],
+            ],
+        ]
+        try JSONSerialization.data(withJSONObject: original).write(to: URL(fileURLWithPath: path))
+
+        let installChange = try HookInstaller.install(id: "antigravity", configDir: directory)
+        XCTAssertEqual(installChange.from, "absent")
+        XCTAssertEqual(installChange.to, "lifecycle")
+        XCTAssertTrue(installChange.changed)
+
+        var now = try XCTUnwrap(try editor(id: "antigravity", in: directory).read())
+        let lint = try XCTUnwrap(now["lint-checker"] as? [String: Any])
+        XCTAssertEqual(lint["enabled"] as? Bool, true)
+        let lintPost = try XCTUnwrap((lint["PostToolUse"] as? [[String: Any]])?.first)
+        XCTAssertEqual(lintPost["matcher"] as? String, "Write")
+        let lintHook = try XCTUnwrap((lintPost["hooks"] as? [[String: Any]])?.first)
+        XCTAssertEqual(lintHook["command"] as? String, "/usr/local/bin/lint.sh")
+        let lintStart = try XCTUnwrap((lint["SessionStart"] as? [[String: Any]])?.first)
+        XCTAssertEqual(lintStart["command"] as? String, "/usr/local/bin/init.sh")
+
+        let quickterm = try XCTUnwrap(now["quickterm"] as? [String: Any])
+        XCTAssertEqual(Set(quickterm.keys), ["SessionStart", "PreInvocation"])
+        let expectedCommand = try HookInstaller.commandString(agent: "antigravity")
+        for event in ["SessionStart", "PreInvocation"] {
+            let handlers = try XCTUnwrap(quickterm[event] as? [[String: Any]])
+            XCTAssertEqual(handlers.count, 1)
+            XCTAssertEqual(handlers[0]["type"] as? String, "command")
+            XCTAssertEqual(handlers[0]["command"] as? String, expectedCommand)
+            XCTAssertEqual(handlers[0]["timeout"] as? Int, 5)
+        }
+
+        let status = HookInstaller.status(id: "antigravity", configDir: directory)
+        XCTAssertTrue(status.installed)
+        XCTAssertEqual(status.detail, "lifecycle")
+        XCTAssertEqual(status.entries, ["SessionStart", "PreInvocation"])
+
+        let removal = try HookInstaller.uninstall(id: "antigravity", configDir: directory)
+        XCTAssertEqual(removal.from, "lifecycle")
+        XCTAssertEqual(removal.to, "absent")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        now = try XCTUnwrap(try editor(id: "antigravity", in: directory).read())
+        XCTAssertNil(now["quickterm"], "an empty quickterm block is dropped on uninstall")
+        XCTAssertNotNil(now["lint-checker"])
+        XCTAssertFalse(HookInstaller.status(id: "antigravity", configDir: directory).installed)
+
+        // Installing into an empty `{}` file and uninstalling leaves `{}` rather than deleting it.
+        let emptyDir = try scratch("antigravity-empty")
+        let emptyPath = configPath("antigravity", in: emptyDir)
+        try Data("{}".utf8).write(to: URL(fileURLWithPath: emptyPath))
+        _ = try HookInstaller.install(id: "antigravity", configDir: emptyDir)
+        _ = try HookInstaller.uninstall(id: "antigravity", configDir: emptyDir)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: emptyPath))
+        let left = try XCTUnwrap(try editor(id: "antigravity", in: emptyDir).read())
+        XCTAssertTrue(left.isEmpty)
+    }
+
+    func testAntigravityRefusesNonObjectQuicktermBlock() throws {
+        let directory = try scratch("antigravity-bad-block")
+        let path = configPath("antigravity", in: directory)
+        assertUnderRoot(path)
+        let raw = #"{"quickterm":"not-an-object","lint-checker":{}}"#
+        try Data(raw.utf8).write(to: URL(fileURLWithPath: path))
+
+        XCTAssertThrowsError(try HookInstaller.install(id: "antigravity", configDir: directory)) { error in
+            let body = error as? ControlErrorBody
+            XCTAssertEqual(body?.code, ControlErrorCode.badRequest.rawValue)
+            XCTAssertTrue(body?.message.contains("quickterm") == true)
+        }
+        XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), raw,
+                       "refusing a malformed quickterm value must not touch a single byte")
+        let status = HookInstaller.status(id: "antigravity", configDir: directory)
+        XCTAssertFalse(status.installed)
+        XCTAssertNotNil(status.issue)
+    }
+
+    func testAntigravityIsIdempotentUnderToolsHookDetail() throws {
+        let initial = try HookInstaller.install(id: "antigravity")
+        assertUnderRoot(try XCTUnwrap(initial.configPath))
+        XCTAssertEqual(initial.from, "absent")
+        XCTAssertEqual(initial.to, "lifecycle")
+
+        // Antigravity declares no tools-tier events, so switching hook-detail to "tools" must not
+        // churn or rewrite the installed entries on launch or on a repeat install.
+        AgentRegistry.shared.settings.hookDetail = "tools"
+        let planned = try HookInstaller.plan(id: "antigravity")
+        XCTAssertFalse(planned.changed, "from \(planned.from) -> to \(planned.to)")
+        XCTAssertEqual(planned.from, "lifecycle")
+        XCTAssertEqual(planned.to, "lifecycle")
+        XCTAssertTrue(HookInstaller.rewriteInstalledEntries().isEmpty)
+        XCTAssertFalse(try HookInstaller.install(id: "antigravity").changed)
+    }
+
+    func testNamedBlockEditorUsesGroupedFormatForToolEventsAndDetectsV1ScriptStale() throws {
+        let directory = try scratch("antigravity-tool-events")
+        let url = URL(fileURLWithPath: directory).appendingPathComponent("hooks.json")
+        let command = try HookInstaller.commandString(agent: "antigravity")
+        let editor = HookConfigEditor(url: url, shape: .of(.antigravity), command: command)
+
+        let installed = editor.installing(events: ["SessionStart", "PreToolUse", "PostToolUse"], into: [:])
+        let block = try XCTUnwrap(installed["quickterm"] as? [String: Any])
+        let start = try XCTUnwrap(block["SessionStart"] as? [[String: Any]])
+        XCTAssertEqual(start.first?["command"] as? String, command)
+        for toolEvent in ["PreToolUse", "PostToolUse"] {
+            let groups = try XCTUnwrap(block[toolEvent] as? [[String: Any]])
+            XCTAssertEqual(groups.count, 1)
+            XCTAssertEqual(groups[0]["matcher"] as? String, "*")
+            let entries = try XCTUnwrap(groups[0]["hooks"] as? [[String: Any]])
+            XCTAssertEqual(entries.first?["command"] as? String, command)
+        }
+        XCTAssertEqual(editor.ownedEvents(in: installed), ["SessionStart", "PreToolUse", "PostToolUse"])
+        XCTAssertTrue(editor.uninstalling(from: installed).isEmpty)
+
+        // A v1 script with the current bundled binary baked in must be flagged stale by plan().
+        _ = try HookInstaller.install(id: "antigravity", configDir: directory)
+        let v1 = """
+        #!/bin/sh
+        # quickterm-hook-script v1
+        QT_BIN='\(HookScript.bundledBinary)'
+        [ -n "${QUICKTERM_SOCKET:-}" ] && [ -n "${QUICKTERM_PANE:-}" ] && [ -n "${QUICKTERM_PANE_TOKEN:-}" ] || exit 0
+        [ -x "$QT_BIN" ] || exit 0
+        "$QT_BIN" agent-event --agent "$1" </dev/stdin >/dev/null 2>&1
+        exit 0
+
+        """
+        let script = HookInstaller.scriptPath(configDir: directory)
+        assertUnderRoot(script)
+        try Data(v1.utf8).write(to: URL(fileURLWithPath: script))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script)
+
+        let plan = try HookInstaller.plan(id: "antigravity", configDir: directory)
+        XCTAssertEqual(plan.from, "lifecycle, script stale")
+        XCTAssertEqual(plan.to, "lifecycle")
+        XCTAssertTrue(plan.changed)
     }
 
     // MARK: Refusals
@@ -645,21 +798,35 @@ final class HookInstallerTests: XCTestCase {
     /// The document the plan's table says each shape writes, built independently of the code that
     /// writes it.
     private func document(events: [String], shape: HookConfigShape, command: String) throws -> Data {
-        if shape.layout == .flat {
+        switch shape.layout {
+        case .flat:
             // kiro-cli's V3 standalone hook file: a version, and one flat list of entries.
             let entries: [Any] = events.map { event in
                 ["name": "quickterm", "trigger": event, "timeout": 5,
                  "action": ["type": "command", "command": command]] as [String: Any]
             }
             return try HookConfigEditor.serialize(["version": "v1", "hooks": entries])
+        case .namedBlock(let blockName):
+            let entry: [String: Any] = ["type": "command", "command": command,
+                                        "timeout": shape.timeout]
+            var block: [String: Any] = [:]
+            for event in events {
+                if event == "PreToolUse" || event == "PostToolUse" {
+                    block[event] = [["matcher": "*", "hooks": [entry]] as [String: Any]]
+                } else {
+                    block[event] = [entry]
+                }
+            }
+            return try HookConfigEditor.serialize([blockName: block])
+        case .grouped:
+            var entry: [String: Any] = ["type": "command", "command": command,
+                                        "timeout": shape.timeout]
+            if shape.isAsync { entry["async"] = true }
+            if let name = shape.entryName { entry["name"] = name }
+            var hooks: [String: Any] = [:]
+            for event in events { hooks[event] = [["hooks": [entry]] as [String: Any]] }
+            return try HookConfigEditor.serialize(["hooks": hooks])
         }
-        var entry: [String: Any] = ["type": "command", "command": command,
-                                    "timeout": shape.timeout]
-        if shape.isAsync { entry["async"] = true }
-        if let name = shape.entryName { entry["name"] = name }
-        var hooks: [String: Any] = [:]
-        for event in events { hooks[event] = [["hooks": [entry]] as [String: Any]] }
-        return try HookConfigEditor.serialize(["hooks": hooks])
     }
 
     private func commands(in root: [String: Any], event: String) -> [String] {
@@ -853,13 +1020,35 @@ final class ControlHooksCommandTests: XCTestCase {
         XCTAssertEqual(claude["configPath"]?.stringValue, settingsPath("claude-code"))
         let antigravity = try XCTUnwrap(agents.first { $0.objectValue?["id"]?.stringValue == "antigravity" }?.objectValue)
         XCTAssertEqual(antigravity["installed"]?.boolValue, false)
-        XCTAssertEqual(antigravity["issue"]?.stringValue, "this rule file declares no installer")
+        XCTAssertNil(antigravity["issue"])
+        XCTAssertEqual(antigravity["configPath"]?.stringValue, settingsPath("antigravity"))
 
         // One agent by name.
         let one = try harness.run("hooks.status", args: ["agent": .string("codex"),
                                                          "config-dir": .string(scratch)])
         one.assertOK()
         XCTAssertEqual(try XCTUnwrap(one.data?.objectValue?["agents"]?.arrayValue).count, 1)
+    }
+
+    func testStatusReportsNoInstallerForARuleWithoutAnInstallTable() throws {
+        let savedRules = AgentRegistry.shared.activeRulesForInstall
+        defer { AgentRegistry.shared.reloadRulesForTesting(savedRules) }
+
+        let custom = try AgentRules.parse("""
+        id = "custom-no-hooks"
+        name = "Custom Agent"
+        process = ["custom-agent"]
+        """)
+        AgentRegistry.shared.reloadRulesForTesting(savedRules + [custom])
+
+        let reply = try harness.run("hooks.status", args: ["agent": .string("custom-no-hooks"),
+                                                           "config-dir": .string(scratch)])
+        reply.assertOK()
+        let agents = try XCTUnwrap(reply.data?.objectValue?["agents"]?.arrayValue)
+        XCTAssertEqual(agents.count, 1)
+        let entry = try XCTUnwrap(agents.first?.objectValue)
+        XCTAssertEqual(entry["installed"]?.boolValue, false)
+        XCTAssertEqual(entry["issue"]?.stringValue, "this rule file declares no installer")
     }
 
     func testAnUnknownAgentIsRefusedWithCandidates() throws {

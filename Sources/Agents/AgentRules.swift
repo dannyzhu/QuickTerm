@@ -68,16 +68,19 @@ struct AgentFieldPath: Equatable {
 }
 
 /// A state a rule file may map an event to. `released` is not a state: it means "this agent's
-/// status is removed from the pane".
+/// status is removed from the pane". `session` records the session id without claiming state
+/// precedence (used when live state comes from another channel, such as OSC 7501).
 enum AgentStateTag: Equatable {
     case released
+    case session
     case state(AgentState, AgentDetail?)
 
-    /// The ten spellings, and no others. A detail belongs to exactly one state
+    /// The eleven spellings, and no others. A detail belongs to exactly one state
     /// (`AgentDetail.coarse`), and `working` / `blocked` are meaningless without one — writing
     /// them bare would be a rule file saying "busy somehow", which no surface can draw.
     static func parse(_ raw: String, key: String) throws -> AgentStateTag {
         if raw == "released" { return .released }
+        if raw == "session" { return .session }
         let parts = raw.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
         guard (1...2).contains(parts.count), let state = AgentState(rawValue: parts[0]) else {
             throw AgentRulesError.invalid(key: key, reason: "\(raw) is not a state tag")
@@ -150,7 +153,7 @@ struct AgentRules: Equatable {
     /// file. All of it is data in `HookConfigShape`, which is why this is a value and not four
     /// installers.
     enum Shape: String, Equatable {
-        case claude, codex, gemini, kiro
+        case antigravity, claude, codex, gemini, kiro
     }
 
     /// What the installer writes, and where. Absent for a rule file describing an agent with no
@@ -251,9 +254,12 @@ struct AgentRules: Equatable {
                 throw AgentRulesError.invalid(key: "[notifications] \(entry.key)",
                                               reason: "a notification maps to one state tag")
             }
-            notifications.append(NotificationRule(
-                prefix: entry.key,
-                tag: try AgentStateTag.parse(raw, key: "[notifications] \(entry.key)")))
+            let tag = try AgentStateTag.parse(raw, key: "[notifications] \(entry.key)")
+            guard tag != .session else {
+                throw AgentRulesError.invalid(key: "[notifications] \(entry.key)",
+                                              reason: "a notification carries no session id")
+            }
+            notifications.append(NotificationRule(prefix: entry.key, tag: tag))
         }
 
         let install = try parseInstall(document)
@@ -344,7 +350,7 @@ struct AgentRules: Equatable {
         }
         guard let shape = Shape(rawValue: rawShape) else {
             throw AgentRulesError.invalid(key: "[install] shape",
-                                          reason: "\(rawShape) is not claude / codex / gemini / kiro")
+                                          reason: "\(rawShape) is not antigravity / claude / codex / gemini / kiro")
         }
         guard let config = table.value("config")?.stringValue, !config.isEmpty else {
             throw AgentRulesError.missing(key: "[install] config")

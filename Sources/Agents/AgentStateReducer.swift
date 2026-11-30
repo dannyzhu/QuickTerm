@@ -144,7 +144,23 @@ enum AgentStateReducer {
             }
             return AgentReduction(status: status, kind: .none)
         }
-        guard case .state(let state, let detail) = tag else {
+        switch tag {
+        case .session:
+            // Record the session id without setting `lastHookAt` or overwriting the live state,
+            // so native OSC 7501 program-status reports remain authoritative.
+            let session = rules.fields.first(rules.fields.session, in: payload)
+            if var status = current {
+                if let session { status.sessionID = session }
+                return AgentReduction(status: status, kind: .none)
+            }
+            guard let session else { return AgentReduction(status: nil, kind: .none) }
+            let hasProcessRule = !rules.process.isEmpty || !rules.processPath.isEmpty
+            return AgentReduction(
+                status: AgentStatus(agent: rules.id, name: rules.name, state: .unknown,
+                                    since: now, evidence: .process, sessionID: session,
+                                    lastHookAt: nil, seenByScan: hasProcessRule),
+                kind: .none)
+        case .released:
             let ended = rules.fields.first(rules.fields.session, in: payload)
             // Another session's end is not this status's end: `/clear` fires SessionEnd(old) and
             // SessionStart(new) back to back, and the async hooks arrive in either order. The old
@@ -156,17 +172,18 @@ enum AgentStateReducer {
             let session = ended ?? current?.sessionID
             return AgentReduction(status: nil, kind: current == nil ? .none : .released,
                                   released: ReleasedSession(agent: rules.id, session: session, at: now))
+        case .state(let state, let detail):
+            var status = AgentStatus(
+                agent: rules.id, name: rules.name, state: state, detail: detail,
+                tool: rules.fields.first(rules.fields.tool, in: payload),
+                message: rules.fields.first(rules.fields.summary, in: payload)
+                    ?? rules.fields.first(rules.fields.message, in: payload),
+                since: now, evidence: .hook,
+                sessionID: rules.fields.first(rules.fields.session, in: payload) ?? current?.sessionID,
+                lastHookAt: now, seenByScan: current?.seenByScan ?? false,
+                progress: current?.progress)
+            return settle(&status, current: current, now: now)
         }
-        var status = AgentStatus(
-            agent: rules.id, name: rules.name, state: state, detail: detail,
-            tool: rules.fields.first(rules.fields.tool, in: payload),
-            message: rules.fields.first(rules.fields.summary, in: payload)
-                ?? rules.fields.first(rules.fields.message, in: payload),
-            since: now, evidence: .hook,
-            sessionID: rules.fields.first(rules.fields.session, in: payload) ?? current?.sessionID,
-            lastHookAt: now, seenByScan: current?.seenByScan ?? false,
-            progress: current?.progress)
-        return settle(&status, current: current, now: now)
     }
 
     private static func reduceReport(state: AgentState, message: String?, rules: AgentRules,
@@ -198,16 +215,20 @@ enum AgentStateReducer {
         guard let tag = rules.tag(title: title, body: body) else {
             return AgentReduction(status: current, kind: .none)
         }
-        guard case .state(let state, let detail) = tag else {
+        switch tag {
+        case .session:
+            return AgentReduction(status: current, kind: .none)
+        case .released:
             return AgentReduction(status: nil, kind: current == nil ? .none : .released,
                                   released: ReleasedSession(agent: rules.id, session: current?.sessionID, at: now))
+        case .state(let state, let detail):
+            var status = AgentStatus(
+                agent: rules.id, name: rules.name, state: state, detail: detail,
+                tool: nil, message: body.isEmpty ? nil : body, since: now, evidence: .notification,
+                sessionID: current?.sessionID, lastHookAt: current?.lastHookAt,
+                seenByScan: current?.seenByScan ?? false)
+            return settle(&status, current: current, now: now)
         }
-        var status = AgentStatus(
-            agent: rules.id, name: rules.name, state: state, detail: detail,
-            tool: nil, message: body.isEmpty ? nil : body, since: now, evidence: .notification,
-            sessionID: current?.sessionID, lastHookAt: current?.lastHookAt,
-            seenByScan: current?.seenByScan ?? false)
-        return settle(&status, current: current, now: now)
     }
 
     // MARK: 2b. Program status (OSC 7501) ranks below a hook, above a text

@@ -323,4 +323,119 @@ final class AgentStateReducerTests: XCTestCase {
         XCTAssertTrue(AgentStateReducer.isStraggler(.notification(title: "Demo finished", body: ""),
                                                     rules: rules, released: blind, now: now))
     }
+
+    // MARK: 6. Session-only hooks alongside native OSC 7501
+
+    private static let antigravityText = """
+    id = "antigravity"
+    name = "Antigravity"
+    process = ["agy", "antigravity"]
+
+    [fields]
+    session = "$.session_id"
+
+    [hooks]
+    SessionStart  = "session"
+    PreInvocation = "session"
+    """
+
+    private func programRecord(_ state: ProgramStatusReport.State,
+                               kind: ProgramStatusReport.Kind? = nil,
+                               app: String = "antigravity",
+                               message: String? = nil,
+                               at offset: TimeInterval) -> PaneSignal {
+        .programStatus(ProgramStatusStore.Record(
+            report: ProgramStatusReport(state: state, kind: kind, progress: nil, id: [],
+                                        app: app, title: nil, message: message),
+            foregroundGroup: 100, updatedAt: now.addingTimeInterval(offset)))
+    }
+
+    func testSessionHookBeforeProgramStatusPreservesSessionIDAndLeavesOSCAuthoritative() throws {
+        let agyRules = try AgentRules.parse(Self.antigravityText)
+        let sessionID = "11111111-1111-4111-8111-111111111111"
+
+        let started = AgentStateReducer.reduce(
+            .hook(agent: "antigravity",
+                  payload: AgentEventPayload(hookEventName: "SessionStart", sessionID: sessionID)),
+            rules: agyRules, current: nil, now: now)
+        XCTAssertEqual(started.kind, .none)
+        XCTAssertEqual(started.status?.agent, "antigravity")
+        XCTAssertEqual(started.status?.state, .unknown)
+        XCTAssertEqual(started.status?.evidence, .process)
+        XCTAssertEqual(started.status?.sessionID, sessionID)
+        XCTAssertNil(started.status?.lastHookAt)
+        XCTAssertEqual(started.status?.seenByScan, true)
+
+        let working = AgentStateReducer.reduce(
+            programRecord(.working, message: "thinking", at: 1),
+            rules: agyRules, current: started.status, now: now.addingTimeInterval(1))
+        XCTAssertEqual(working.kind, .changed)
+        XCTAssertEqual(working.status?.state, .working)
+        XCTAssertEqual(working.status?.evidence, .programStatus)
+        XCTAssertEqual(working.status?.sessionID, sessionID)
+        XCTAssertNil(working.status?.lastHookAt)
+
+        let blocked = AgentStateReducer.reduce(
+            programRecord(.blocked, kind: .permission, message: "Run command", at: 2),
+            rules: agyRules, current: working.status, now: now.addingTimeInterval(2))
+        XCTAssertEqual(blocked.kind, .changed)
+        XCTAssertEqual(blocked.status?.state, .blocked)
+        XCTAssertEqual(blocked.status?.detail, .approval)
+        XCTAssertEqual(blocked.status?.evidence, .programStatus)
+        XCTAssertEqual(blocked.status?.sessionID, sessionID)
+        XCTAssertNil(blocked.status?.lastHookAt)
+
+        let done = AgentStateReducer.reduce(
+            programRecord(.done, at: 3),
+            rules: agyRules, current: blocked.status, now: now.addingTimeInterval(3))
+        XCTAssertEqual(done.kind, .changed)
+        XCTAssertEqual(done.status?.state, .done)
+        XCTAssertEqual(done.status?.evidence, .programStatus)
+        XCTAssertEqual(done.status?.sessionID, sessionID)
+        XCTAssertNil(done.status?.lastHookAt)
+
+        let cleared = AgentStateReducer.reduce(
+            programRecord(.clear, at: 4),
+            rules: agyRules, current: done.status, now: now.addingTimeInterval(4))
+        XCTAssertEqual(cleared.kind, .released)
+        XCTAssertNil(cleared.status)
+        XCTAssertEqual(cleared.released,
+                       AgentStateReducer.ReleasedSession(agent: "antigravity", session: sessionID,
+                                                         at: now.addingTimeInterval(4)))
+    }
+
+    func testSessionHookAfterProgramStatusUpdatesSessionIDInPlace() throws {
+        let agyRules = try AgentRules.parse(Self.antigravityText)
+        let firstID = "11111111-1111-4111-8111-111111111111"
+        let secondID = "22222222-2222-4222-8222-222222222222"
+
+        let idle = AgentStateReducer.reduce(
+            programRecord(.idle, at: 0),
+            rules: agyRules, current: nil, now: now)
+        XCTAssertEqual(idle.kind, .changed)
+        XCTAssertEqual(idle.status?.state, .idle)
+        XCTAssertEqual(idle.status?.evidence, .programStatus)
+        XCTAssertNil(idle.status?.sessionID)
+        XCTAssertNil(idle.status?.lastHookAt)
+
+        let first = AgentStateReducer.reduce(
+            .hook(agent: "antigravity",
+                  payload: AgentEventPayload(hookEventName: "PreInvocation", sessionID: firstID)),
+            rules: agyRules, current: idle.status, now: now.addingTimeInterval(1))
+        XCTAssertEqual(first.kind, .none)
+        XCTAssertEqual(first.status?.state, .idle)
+        XCTAssertEqual(first.status?.evidence, .programStatus)
+        XCTAssertEqual(first.status?.sessionID, firstID)
+        XCTAssertNil(first.status?.lastHookAt)
+
+        let second = AgentStateReducer.reduce(
+            .hook(agent: "antigravity",
+                  payload: AgentEventPayload(hookEventName: "PreInvocation", sessionID: secondID)),
+            rules: agyRules, current: first.status, now: now.addingTimeInterval(2))
+        XCTAssertEqual(second.kind, .none)
+        XCTAssertEqual(second.status?.state, .idle)
+        XCTAssertEqual(second.status?.evidence, .programStatus)
+        XCTAssertEqual(second.status?.sessionID, secondID)
+        XCTAssertNil(second.status?.lastHookAt)
+    }
 }

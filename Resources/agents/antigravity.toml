@@ -1,6 +1,23 @@
 # QuickTerm agent rules — Antigravity CLI (agy).
-# Antigravity emits native OSC 7501 program-status sequences (`app=antigravity`), so its state
-# comes from `ProgramStatusStore` rather than a QuickTerm shell hook installer.
+# Antigravity emits native OSC 7501 program-status sequences (`app=antigravity`), so its live
+# state and alarms come from `ProgramStatusStore`. Hooks are installed solely to record the active
+# `conversationId` (`= "session"`), without claiming hook state precedence.
 id = "antigravity"
 name = "Antigravity"
 process = ["agy", "antigravity"]
+
+[fields]
+session = "$.session_id"
+
+[hooks]
+SessionStart  = "session"
+PreInvocation = "session"
+
+[install]
+shape     = "antigravity"
+config    = "~/.gemini/config/hooks.json"
+lifecycle = ["SessionStart", "PreInvocation"]
+
+[resume]
+session = ["agy", "--resume", "{session}"]
+latest  = ["agy", "--continue"]
