@@ -96,6 +96,9 @@ final class MainWindowController: BaseTerminalController {
     static let floatingEdgeBand: CGFloat = 14
     /// Two-finger horizontal swipes in the scrolling layout, turned into one-column steps.
     private var swipeStep = SwipeStep()
+    /// Two-finger swipes / mouse wheel inside the horizontal theme carousel.
+    private var themeSwipeStep = SwipeStep()
+    private var lastThemeWheelStep: TimeInterval = -.greatestFiniteMagnitude
     /// This screen's index (0 = the first screen, whose title is always `QuickTerm`); once closed
     /// the index can be reused by a new screen.
     let screenIndex: Int
@@ -361,6 +364,8 @@ final class MainWindowController: BaseTerminalController {
             onSelectWorkspace: { [weak self] i in self?.switchWorkspace(i) },
             onRenameWorkspace: { [weak self] i in self?.promptWorkspaceTitle(i) },
             onPanelChoose: { [weak self] i in self?.choosePanelItem(i) },
+            onThemeSelect: { [weak self] i in self?.selectThemeSlice(i) },
+            onPanelDismiss: { [weak self] in self?.dismissPanel() },
             onUpdateClick: { [weak self] in self?.session.updates.showSheet() })
             .environmentObject(themeManager)
             // The UI language, for `@EnvironmentObject private var i18n: Localization` in any
@@ -540,6 +545,10 @@ final class MainWindowController: BaseTerminalController {
             ModifierState.shared.sync(event.modifierFlags, source: .scroll)
             guard let self, let window = self.window, event.window === window,
                   let content = window.contentView else { return event }
+            if self.model.activePanel == .themes {
+                self.handleThemeScroll(event)
+                return nil
+            }
             let p = content.convert(event.locationInWindow, from: nil)
             let yTop = content.isFlipped ? p.y : content.bounds.height - p.y
             if self.model.barVisible, yTop < StatusBarView.height {
@@ -954,6 +963,7 @@ final class MainWindowController: BaseTerminalController {
     /// go red.
     private func teardown() {
         guard !isClosed else { return }
+        if model.activePanel == .themes { dismissPanel() }
         isClosed = true
         flushPendingCloses()
         NotificationCenter.default.removeObserver(self)
@@ -1174,7 +1184,11 @@ final class MainWindowController: BaseTerminalController {
             model.barVisible.toggle()
 
         case .themePicker:
-            openPanel(.themes, selection: themeManager.themes.firstIndex(of: themeManager.current) ?? 0)
+            if model.activePanel == .themes {
+                dismissPanel()
+            } else {
+                openPanel(.themes, selection: themeManager.themes.firstIndex(of: themeManager.current) ?? 0)
+            }
         case .backgroundMenu:
             if model.activePanel == .backgrounds {
                 themeManager.nextBackground()
@@ -1597,11 +1611,66 @@ final class MainWindowController: BaseTerminalController {
     // MARK: Overlay panels (Walker style)
 
     func openPanel(_ panel: OverlayPanel, selection: Int = 0) {
+        if model.activePanel == .themes, panel != .themes {
+            themeManager.cancelThemePreview()
+        }
+        if panel == .themes {
+            themeManager.beginThemePreview()
+        }
         if panel == .keybindings {
             model.keybindingRows = keybindings.displayBindings()
         }
         model.activePanel = panel
         model.panelSelection = selection
+    }
+
+    /// Close the active overlay panel without confirming, reverting any live theme preview.
+    func dismissPanel() {
+        if model.activePanel == .themes {
+            themeManager.cancelThemePreview()
+        }
+        model.activePanel = nil
+    }
+
+    /// Move the theme carousel horizontally with wrap-around and live-preview the newly selected
+    /// theme immediately.
+    func stepThemeSelection(by delta: Int) {
+        guard model.activePanel == .themes else { return }
+        let themes = themeManager.themes
+        guard !themes.isEmpty else { return }
+        let next = ((model.panelSelection + delta) % themes.count + themes.count) % themes.count
+        model.panelSelection = next
+        themeManager.preview(themes[next])
+    }
+
+    /// Handle a click on a theme slice: clicking an unselected slice switches and previews it;
+    /// clicking the already-selected slice confirms and saves it.
+    func selectThemeSlice(_ index: Int) {
+        guard model.activePanel == .themes, themeManager.themes.indices.contains(index) else { return }
+        if index == model.panelSelection {
+            choosePanelItem(index)
+        } else {
+            model.panelSelection = index
+            themeManager.preview(themeManager.themes[index])
+        }
+    }
+
+    private func handleThemeScroll(_ event: NSEvent) {
+        if event.hasPreciseScrollingDeltas {
+            let axisDelta = abs(event.scrollingDeltaX) >= abs(event.scrollingDeltaY)
+                ? event.scrollingDeltaX : event.scrollingDeltaY
+            let fingers = event.isDirectionInvertedFromDevice ? axisDelta : -axisDelta
+            if let step = themeSwipeStep.feed(deltaX: fingers, phase: event.phase,
+                                              momentum: event.momentumPhase, at: event.timestamp) {
+                stepThemeSelection(by: step == .right ? 1 : -1)
+            }
+            return
+        }
+        let delta = abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)
+            ? event.scrollingDeltaX : event.scrollingDeltaY
+        guard abs(delta) > 0.1, event.timestamp - lastThemeWheelStep >= 0.08 else { return }
+        lastThemeWheelStep = event.timestamp
+        stepThemeSelection(by: delta < 0 ? 1 : -1)
     }
 
     private var panelItemCount: Int {
@@ -1622,9 +1691,37 @@ final class MainWindowController: BaseTerminalController {
 
     /// Keyboard navigation inside a panel; true means the event was consumed
     private func handlePanelKey(_ event: NSEvent) -> Bool {
-        switch KeybindingMap.normalizedKey(for: event) {
+        let key = KeybindingMap.normalizedKey(for: event)
+        if model.activePanel == .themes {
+            let bareMods = event.modifierFlags.intersection([.command, .control, .option]).isEmpty
+            switch key {
+            case "escape":
+                dismissPanel()
+                return true
+            case "left":
+                stepThemeSelection(by: -1)
+                return true
+            case "right":
+                stepThemeSelection(by: 1)
+                return true
+            case "h" where bareMods:
+                stepThemeSelection(by: -1)
+                return true
+            case "l" where bareMods:
+                stepThemeSelection(by: 1)
+                return true
+            case "up", "down":
+                return true
+            case "return":
+                choosePanelItem(model.panelSelection)
+                return true
+            default:
+                return false
+            }
+        }
+        switch key {
         case "escape":
-            model.activePanel = nil
+            dismissPanel()
             return true
         case "up":
             model.panelSelection = max(0, model.panelSelection - panelRowStep)
@@ -1651,7 +1748,12 @@ final class MainWindowController: BaseTerminalController {
         switch model.activePanel {
         case .themes:
             if themeManager.themes.indices.contains(index) {
-                themeManager.apply(themeManager.themes[index])
+                if themeManager.current != themeManager.themes[index] {
+                    themeManager.preview(themeManager.themes[index])
+                }
+                themeManager.commitThemePreview()
+            } else {
+                themeManager.cancelThemePreview()
             }
             model.activePanel = nil
         case .backgrounds:

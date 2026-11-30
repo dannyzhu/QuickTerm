@@ -70,4 +70,107 @@ final class ThemeTests: XCTestCase {
         XCTAssertEqual(ThemeManager.discoverBackgrounds(
             in: dir.appendingPathComponent("missing")), [], "a missing directory returns an empty list")
     }
+
+    @MainActor
+    func testThemePreviewCancelRestoresThemeAndBackgroundWithoutPersisting() throws {
+        let manager = ThemeManager()
+        manager.previewReloadDebounce = 0
+        guard manager.themes.count >= 2 else {
+            return XCTFail("need at least two bundled themes")
+        }
+        // Pick a theme with multiple wallpapers so we can verify backgroundIndex restoration too.
+        let original = manager.themes.first { $0.backgroundURLs.count >= 2 } ?? manager.themes[0]
+        let alternate = try XCTUnwrap(manager.themes.first { $0 != original })
+        let savedThemeKey = "quickterm.theme"
+        let savedBgKey = "quickterm.backgroundIndex"
+        let prevSavedTheme = UserDefaults.standard.string(forKey: savedThemeKey)
+        let prevSavedBg = UserDefaults.standard.object(forKey: savedBgKey)
+        defer {
+            if let prevSavedTheme {
+                UserDefaults.standard.set(prevSavedTheme, forKey: savedThemeKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: savedThemeKey)
+            }
+            if let prevSavedBg {
+                UserDefaults.standard.set(prevSavedBg, forKey: savedBgKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: savedBgKey)
+            }
+        }
+
+        manager.apply(original)
+        let originalBg = original.backgroundURLs.count >= 2 ? 1 : 0
+        manager.selectBackground(originalBg)
+        XCTAssertEqual(UserDefaults.standard.string(forKey: savedThemeKey), original.name)
+        XCTAssertEqual(UserDefaults.standard.integer(forKey: savedBgKey), originalBg)
+
+        var reloadCount = 0
+        let token = NSObject()
+        manager.addOverlayListener(token: token) { reloadCount += 1 }
+        defer { manager.removeOverlayListener(token: token) }
+
+        manager.beginThemePreview()
+        XCTAssertTrue(manager.isPreviewingTheme)
+
+        manager.preview(alternate)
+        XCTAssertEqual(manager.current, alternate)
+        XCTAssertEqual(manager.backgroundIndex, 0)
+        XCTAssertEqual(reloadCount, 1, "preview should hot-reload the live appearance")
+        XCTAssertEqual(UserDefaults.standard.string(forKey: savedThemeKey), original.name,
+                       "preview must not overwrite persisted theme")
+        XCTAssertEqual(UserDefaults.standard.integer(forKey: savedBgKey), originalBg,
+                       "preview must not overwrite persisted background index")
+
+        // Stepping back onto the original theme during preview restores its previous wallpaper.
+        manager.preview(original)
+        XCTAssertEqual(manager.current, original)
+        XCTAssertEqual(manager.backgroundIndex, originalBg)
+
+        // Step away again, then cancel: both theme and original wallpaper index must be restored.
+        manager.preview(alternate)
+        manager.cancelThemePreview()
+        XCTAssertFalse(manager.isPreviewingTheme)
+        XCTAssertEqual(manager.current, original)
+        XCTAssertEqual(manager.backgroundIndex, originalBg)
+        XCTAssertEqual(UserDefaults.standard.string(forKey: savedThemeKey), original.name)
+        XCTAssertEqual(UserDefaults.standard.integer(forKey: savedBgKey), originalBg)
+    }
+
+    @MainActor
+    func testThemePreviewCommitPersistsSelection() throws {
+        let manager = ThemeManager()
+        manager.previewReloadDebounce = 0
+        guard manager.themes.count >= 2 else {
+            return XCTFail("need at least two bundled themes")
+        }
+        let original = manager.themes[0]
+        let target = manager.themes[1]
+        let savedThemeKey = "quickterm.theme"
+        let savedBgKey = "quickterm.backgroundIndex"
+        let prevSavedTheme = UserDefaults.standard.string(forKey: savedThemeKey)
+        let prevSavedBg = UserDefaults.standard.object(forKey: savedBgKey)
+        defer {
+            if let prevSavedTheme {
+                UserDefaults.standard.set(prevSavedTheme, forKey: savedThemeKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: savedThemeKey)
+            }
+            if let prevSavedBg {
+                UserDefaults.standard.set(prevSavedBg, forKey: savedBgKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: savedBgKey)
+            }
+        }
+
+        manager.apply(original)
+        manager.beginThemePreview()
+        manager.preview(target)
+        XCTAssertEqual(UserDefaults.standard.string(forKey: savedThemeKey), original.name)
+
+        manager.commitThemePreview()
+        XCTAssertFalse(manager.isPreviewingTheme)
+        XCTAssertEqual(manager.current, target)
+        XCTAssertEqual(UserDefaults.standard.string(forKey: savedThemeKey), target.name)
+        XCTAssertEqual(UserDefaults.standard.integer(forKey: savedBgKey), 0)
+    }
 }

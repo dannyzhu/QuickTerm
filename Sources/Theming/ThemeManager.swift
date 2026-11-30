@@ -114,6 +114,26 @@ final class ThemeManager: ObservableObject {
     private static let defaultsThemeKey = "quickterm.theme"
     private static let defaultsBgKey = "quickterm.backgroundIndex"
 
+    /// Snapshot captured when entering live theme preview, restored on cancel so neither the
+    /// previous theme nor its chosen wallpaper index is lost.
+    private struct ThemePreviewSnapshot {
+        let theme: Theme
+        let backgroundIndex: Int
+    }
+
+    private var previewSnapshot: ThemePreviewSnapshot?
+    private var pendingOverlayReload: DispatchWorkItem?
+    private var overlayDirty = false
+    private var lastOverlayWriteTime: CFAbsoluteTime = 0
+
+    /// Coalescing window for engine overlay reloads during rapid preview navigation (e.g. holding
+    /// left/right). SwiftUI chrome and wallpaper update immediately on every step. Tests may set
+    /// this to 0 for synchronous reloads.
+    var previewReloadDebounce: TimeInterval = 0.065
+
+    /// True while a live theme preview session is open and uncommitted.
+    var isPreviewingTheme: Bool { previewSnapshot != nil }
+
     // MARK: Palette (the UI layer's only source of color)
 
     /// Directory of user-supplied wallpapers, shared by every theme:
@@ -201,11 +221,89 @@ final class ThemeManager: ObservableObject {
     // MARK: Switching
 
     func apply(_ theme: Theme) {
+        pendingOverlayReload?.cancel()
+        pendingOverlayReload = nil
+        previewSnapshot = nil
+        overlayDirty = false
         current = theme
         backgroundIndex = 0
         UserDefaults.standard.set(theme.name, forKey: Self.defaultsThemeKey)
         UserDefaults.standard.set(0, forKey: Self.defaultsBgKey)
         writeOverlay()
+    }
+
+    /// Capture the current theme and wallpaper index before starting live preview navigation.
+    func beginThemePreview() {
+        guard previewSnapshot == nil else { return }
+        previewSnapshot = ThemePreviewSnapshot(theme: current, backgroundIndex: backgroundIndex)
+    }
+
+    /// Switch the live appearance to `theme` without persisting to UserDefaults. Stepping back
+    /// onto the original theme restores its previous wallpaper index instead of resetting to 0.
+    func preview(_ theme: Theme) {
+        if previewSnapshot == nil { beginThemePreview() }
+        let targetBg = (previewSnapshot?.theme == theme) ? (previewSnapshot?.backgroundIndex ?? 0) : 0
+        guard current != theme || backgroundIndex != targetBg else { return }
+        let themeChanged = current != theme
+        current = theme
+        backgroundIndex = targetBg
+        if themeChanged {
+            schedulePreviewOverlayWrite()
+        }
+    }
+
+    /// Persist the currently previewed theme and wallpaper index, flushing any pending engine
+    /// overlay reload synchronously.
+    func commitThemePreview() {
+        pendingOverlayReload?.cancel()
+        pendingOverlayReload = nil
+        guard previewSnapshot != nil else { return }
+        previewSnapshot = nil
+        UserDefaults.standard.set(current.name, forKey: Self.defaultsThemeKey)
+        UserDefaults.standard.set(backgroundIndex, forKey: Self.defaultsBgKey)
+        if overlayDirty {
+            overlayDirty = false
+            writeOverlay()
+        }
+    }
+
+    /// Abort the preview session and restore both the original theme and wallpaper index without
+    /// modifying UserDefaults.
+    func cancelThemePreview() {
+        pendingOverlayReload?.cancel()
+        pendingOverlayReload = nil
+        guard let snapshot = previewSnapshot else { return }
+        previewSnapshot = nil
+        let needsOverlayWrite = overlayDirty || current != snapshot.theme
+        current = snapshot.theme
+        backgroundIndex = snapshot.backgroundIndex
+        overlayDirty = false
+        if needsOverlayWrite {
+            writeOverlay()
+        }
+    }
+
+    private func schedulePreviewOverlayWrite() {
+        pendingOverlayReload?.cancel()
+        pendingOverlayReload = nil
+        let now = CFAbsoluteTimeGetCurrent()
+        // First step after an idle pause reloads immediately so a single tap feels instant;
+        // rapid key repeats coalesce into a short trailing reload to keep animation smooth.
+        if previewReloadDebounce <= 0 || now - lastOverlayWriteTime >= previewReloadDebounce * 2 {
+            overlayDirty = false
+            lastOverlayWriteTime = now
+            writeOverlay()
+            return
+        }
+        overlayDirty = true
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.overlayDirty else { return }
+            self.overlayDirty = false
+            self.lastOverlayWriteTime = CFAbsoluteTimeGetCurrent()
+            self.writeOverlay()
+        }
+        pendingOverlayReload = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + previewReloadDebounce, execute: work)
     }
 
     /// Next wallpaper, wrapping around (spec §4.3).

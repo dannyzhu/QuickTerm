@@ -32,6 +32,7 @@
 /* MARK: - theme picker */
 
 "palette.theme.light-badge" = "浅色";
+"palette.theme.hint" = "← → 切换 · 回车确认 · Esc 取消";
 
 /* MARK: - background picker */
 

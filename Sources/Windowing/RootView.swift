@@ -251,6 +251,10 @@ struct RootView: View {
     /// Right-click on a workspace pill: name or rename it
     let onRenameWorkspace: (Int) -> Void
     let onPanelChoose: (Int) -> Void
+    /// Single click on a theme carousel slice: previews an unselected slice, confirms the active one
+    let onThemeSelect: (Int) -> Void
+    /// Dismiss the active overlay panel (cancels any uncommitted live theme preview)
+    let onPanelDismiss: () -> Void
     /// A click on the update indicator in the status bar
     let onUpdateClick: () -> Void
 
@@ -262,7 +266,7 @@ struct RootView: View {
             // wallpaper through.
             theme.background
             if let url = theme.currentBackgroundURL {
-                WallpaperThumb(url: url).id(url)
+                WallpaperThumb(url: url)
             }
             content
         }
@@ -342,9 +346,14 @@ struct RootView: View {
                 }
 
                 if model.activePanel != nil {
-                    Color.black.opacity(0.25).onTapGesture { model.activePanel = nil }
-                    OverlayPanelView(model: model, onChoose: onPanelChoose)
-                        .padding(40)
+                    Color.black.opacity(model.activePanel == .themes ? 0.16 : 0.25)
+                        .onTapGesture { onPanelDismiss() }
+                    if model.activePanel == .themes {
+                        ThemeCarouselView(model: model, onSelect: onThemeSelect)
+                    } else {
+                        OverlayPanelView(model: model, onChoose: onPanelChoose)
+                            .padding(40)
+                    }
                 }
             }
         }

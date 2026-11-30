@@ -50,6 +50,9 @@
 /* Marks a theme whose background is light, shown next to its name. */
 "palette.theme.light-badge" = "light";
 
+/* Keybinding hint shown below the horizontal theme carousel. */
+"palette.theme.hint" = "← → Switch · Return Apply · Esc Cancel";
+
 /* MARK: - background picker */
 
 "palette.background.choose-image" = "Choose an Image…";

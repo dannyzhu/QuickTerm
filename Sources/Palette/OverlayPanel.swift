@@ -68,11 +68,10 @@ struct OverlayPanelView: View {
     var body: some View {
         VStack(spacing: 0) {
             switch model.activePanel {
-            case .themes: themeList
             case .backgrounds: backgroundGrid
             case .keybindings: keybindingList
             case .menu: menuList
-            case nil: EmptyView()
+            case .themes, nil: EmptyView()
             }
         }
         .frame(maxWidth: panelWidth)
@@ -86,50 +85,6 @@ struct OverlayPanelView: View {
         model.activePanel == .keybindings ? 560 : 420
     }
 
-    // MARK: Theme picker (name + an 8-color swatch strip + a light marker, spec §4.5)
-
-    private var themeList: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                VStack(spacing: 0) {
-                    ForEach(Array(theme.themes.enumerated()), id: \.element.id) { index, item in
-                        HStack(spacing: 10) {
-                            Text(item.displayName)
-                            if item.isLight {
-                                Text(i18n("palette.theme.light-badge"))
-                                    .font(.custom("Monaco", size: 11)).opacity(0.6)
-                            }
-                            Spacer()
-                            swatches(item)
-                        }
-                        .padding(.vertical, 7)
-                        .padding(.horizontal, 14)
-                        .background(model.panelSelection == index
-                                    ? theme.foreground.opacity(0.07) : .clear)
-                        .contentShape(Rectangle())
-                        .onTapGesture { onChoose(index) }
-                        .id(index)
-                    }
-                }
-            }
-            .frame(maxHeight: 420)
-            .onChange(of: model.panelSelection) { _, sel in
-                proxy.scrollTo(sel)
-            }
-        }
-    }
-
-    private func swatches(_ item: Theme) -> some View {
-        HStack(spacing: 2) {
-            ForEach(["red", "yellow", "green", "cyan", "blue", "magenta", "foreground", "accent"],
-                    id: \.self) { key in
-                Rectangle()
-                    .fill(item.color(key) ?? .clear)
-                    .frame(width: 10, height: 14)
-            }
-        }
-    }
-
     // MARK: Background picker (a grid of thumbnails, spec §4.3)
 
     private var backgroundGrid: some View {
@@ -139,7 +94,7 @@ struct OverlayPanelView: View {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8),
                                          count: Self.backgroundsColumns), spacing: 8) {
                     ForEach(Array(choices.enumerated()), id: \.offset) { index, url in
-                        WallpaperThumb(url: url)
+                        WallpaperThumb(url: url, maxPixelSize: 420)
                             .frame(height: 76)
                             .clipped()
                             .overlay(Rectangle().stroke(
@@ -229,22 +184,45 @@ struct OverlayPanelView: View {
     }
 }
 
-/// A wallpaper thumbnail or full-size image loaded from a local file (with simple caching).
+/// A wallpaper thumbnail or full-size image loaded asynchronously through `ThemeImageCache`.
+/// Keeping the previous image on screen until the next URL decodes prevents blank flashes during
+/// live theme preview.
 struct WallpaperThumb: View {
     let url: URL
+    var maxPixelSize: CGFloat? = nil
     @State private var image: NSImage?
 
     var body: some View {
         GeometryReader { geo in
-            if let image {
-                Image(nsImage: image)
+            if let shown = resolvedImage {
+                Image(nsImage: shown)
                     .resizable()
                     .scaledToFill()
                     .frame(width: geo.size.width, height: geo.size.height)
                     .clipped()
             } else {
-                Color.clear.onAppear { image = NSImage(contentsOf: url) }
+                Color.clear
             }
+        }
+        .onAppear { loadIfNeeded(url) }
+        .onChange(of: url) { _, next in loadIfNeeded(next) }
+    }
+
+    private var resolvedImage: NSImage? {
+        if let hit = ThemeImageCache.shared.cachedImage(for: url, maxPixelSize: maxPixelSize) {
+            return hit
+        }
+        return image
+    }
+
+    private func loadIfNeeded(_ target: URL) {
+        if let hit = ThemeImageCache.shared.cachedImage(for: target, maxPixelSize: maxPixelSize) {
+            image = hit
+            return
+        }
+        ThemeImageCache.shared.load(url: target, maxPixelSize: maxPixelSize) { decoded in
+            guard target == url else { return }
+            image = decoded
         }
     }
 }
