@@ -677,11 +677,13 @@ final class AgentRegistry: NoticeSink {
         let takesOverReport = before?.evidence == .programStatus
             && (after?.evidence == .hook || after?.evidence == .report)
         if isNeedsUser, !wasNeedsUser || takesOverReport, let status = after {
+            let body = agentNoticeDescription(status: status, rules: rules, pane: pane,
+                                              message: status.message)
             let request = NoticeRequest(
                 source: .agent(status.agent), pane: pane, urgency: .needsUser,
                 evidence: status.evidence,
                 title: composedTitle(status, rules: rules, signal: signal),
-                body: status.message, bodySensitive: true, origin: origin)
+                body: body, bodySensitive: true, origin: origin)
             switch center.post(request) {
             case .posted(let id), .duplicate(let id):
                 noticeIDs[pane] = id
@@ -730,10 +732,37 @@ final class AgentRegistry: NoticeSink {
         // notices never count toward the Dock badge and resolve the moment the pane is focused.
         if let status = after, status.state == .done, !wasNeedsUser || outcome.resolved > 0,
            center.settings.done {
+            let body = agentNoticeDescription(status: status, rules: rules, pane: pane,
+                                              message: status.message)
             center.post(NoticeRequest(source: .agent(status.agent), pane: pane, urgency: .info,
                                       evidence: .composed, title: L("notice.agent.done", status.name),
-                                      body: nil, bodySensitive: false))
+                                      body: body, bodySensitive: body != nil))
         }
+    }
+
+    /// Composes the human-readable description carried in an agent notice's body: the pane's
+    /// conversation/session name and/or active action message, deduplicated so a session name
+    /// already carried in `message` is never repeated. `customTitle` is omitted here because
+    /// `SystemNotificationSink.subtitle(for:)` already renders it in the banner subtitle.
+    private func agentNoticeDescription(status: AgentStatus?, rules: AgentRules?, pane: UUID,
+                                        message: String?) -> String? {
+        let paneView = locator.locate(pane)?.pane
+        let sessionTitle: String? = status.flatMap { current in
+            AgentSessionTitle.resolve(
+                terminalTitle: paneView?.terminalReportedTitle,
+                status: current,
+                processNames: rules?.process ?? [],
+                cwd: paneView?.workingDirectory
+            )
+        }
+        let msg = message.map(ProgramStatusReport.displayText).flatMap { $0.isEmpty ? nil : $0 }
+        if let sessionTitle, let msg {
+            if sessionTitle.caseInsensitiveCompare(msg) == .orderedSame {
+                return msg
+            }
+            return TitleRules.fromTypedInput("\(sessionTitle): \(msg)")
+        }
+        return msg ?? sessionTitle
     }
 
     /// `t3 (2E6E1B94, screen 1 workspace 2)` for the diagnostic log: the handle alone cannot show
@@ -1096,7 +1125,16 @@ final class AgentRegistry: NoticeSink {
 
     private func postProgramNotice(_ report: ProgramStatusReport, source: NoticeSource, label: String,
                                    urgency: NoticeUrgency, pane: UUID) {
-        let body = report.message.map(ProgramStatusReport.displayText).flatMap { $0.isEmpty ? nil : $0 }
+        let rawMessage = report.message.map(ProgramStatusReport.displayText).flatMap { $0.isEmpty ? nil : $0 }
+        let body: String?
+        if case .agent(let id) = source {
+            let status = statuses[pane]?.agent == id ? statuses[pane] : nil
+            let msg = rawMessage
+                ?? report.title.map(ProgramStatusReport.displayText).flatMap { $0.isEmpty ? nil : $0 }
+            body = agentNoticeDescription(status: status, rules: rules[id], pane: pane, message: msg)
+        } else {
+            body = rawMessage
+        }
         center.post(NoticeRequest(source: source, pane: pane, urgency: urgency,
                                   evidence: .programStatus,
                                   title: programTitle(report, label: label), body: body,

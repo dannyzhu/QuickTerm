@@ -1480,5 +1480,65 @@ final class AgentRegistryTests: XCTestCase {
         XCTAssertEqual(registry.status(pane: pane.id)?.sessionTitle, "second thread")
         XCTAssertEqual(pane.view.agentStatus?.sessionTitle, "second thread")
     }
+
+    func testAgentNoticesCarrySessionTitleAndDeduplicateMessage() throws {
+        // 1. Hook-based agent with a known session title (from local lookup):
+        //    - PermissionRequest combines `sessionTitle: command`
+        //    - Stop (`done`) carries `sessionTitle` in body
+        let sessionID = "s-session-notice"
+        registry.sessionTitleLookup = { agent, sid in
+            agent == "demo" && sid == sessionID ? "Fix Auth Timeout" : nil
+        }
+        let pane = try addPane()
+        let origin = NoticeOrigin(lineageRoot: 4242, sessionID: sessionID)
+        registry.apply(hook("PermissionRequest", tool: "Bash", command: "rm -rf build",
+                            session: sessionID),
+                       pane: pane.id, origin: origin)
+        let approval = try XCTUnwrap(center.live(pane: pane.id).first)
+        XCTAssertEqual(approval.body, "Fix Auth Timeout: rm -rf build")
+        XCTAssertTrue(approval.bodySensitive)
+
+        now += 1
+        registry.apply(hook("Stop", session: sessionID), pane: pane.id, origin: origin)
+        let done = try XCTUnwrap(center.live(pane: pane.id).first)
+        XCTAssertEqual(done.urgency, .info)
+        XCTAssertEqual(done.title, L("notice.agent.done", "Demo"))
+        XCTAssertEqual(done.body, "Fix Auth Timeout")
+        XCTAssertTrue(done.bodySensitive)
+
+        // 2. OSC 7501 Antigravity: `working` remembers session name; `done` without message
+        //    falls back to it, and `done` repeating the same message does not duplicate it.
+        let agyRule = """
+        id = "antigravity"
+        name = "Antigravity"
+        process = ["agy", "antigravity"]
+
+        [fields]
+        session = "$.session_id"
+
+        [hooks]
+        SessionStart  = "session"
+        PreInvocation = "session"
+        """
+        useProgramStore()
+        registry.reloadRulesForTesting([try AgentRules.parse(agyRule)])
+        registry.settings.enabled = ["antigravity"]
+
+        let agyPane = try addPane()
+        send(report(.working, app: "antigravity", message: "Quickterm Theme Switcher Redesign"),
+             agyPane.id)
+        send(report(.done, app: "antigravity", message: nil), agyPane.id)
+        let agyDone = try XCTUnwrap(live(agyPane.id, source: "agent:antigravity").first)
+        XCTAssertEqual(agyDone.title, L("notice.agent.done", "Antigravity"))
+        XCTAssertEqual(agyDone.body, "Quickterm Theme Switcher Redesign")
+
+        let agyPane2 = try addPane()
+        send(report(.working, app: "antigravity", message: "Quickterm Theme Switcher Redesign"),
+             agyPane2.id)
+        send(report(.done, app: "antigravity", message: "Quickterm Theme Switcher Redesign"),
+             agyPane2.id)
+        let agyDone2 = try XCTUnwrap(live(agyPane2.id, source: "agent:antigravity").first)
+        XCTAssertEqual(agyDone2.body, "Quickterm Theme Switcher Redesign")
+    }
 }
 

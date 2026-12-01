@@ -411,6 +411,26 @@ final class NoticeSystemSinkTests: XCTestCase {
         }
     }
 
+    func testAgentNoticeBodyShowsUnderDefaultComposedModeAndRespectsNever() throws {
+        let pane = try addPane(active: false)
+        settings.systemBody = "composed"
+        center.post(request(pane, urgency: .info, source: .agent("antigravity"),
+                            title: L("notice.agent.done", "Antigravity"),
+                            body: "Quickterm Theme Switcher Redesign",
+                            sensitive: true, evidence: .programStatus))
+        XCTAssertEqual(recorder.lastContent?.body, "Quickterm Theme Switcher Redesign")
+
+        recorder.reset()
+        center.resetForTesting()
+        settings.systemBody = "never"
+        let second = try addPane(active: false)
+        center.post(request(second, urgency: .info, source: .agent("antigravity"),
+                            title: L("notice.agent.done", "Antigravity"),
+                            body: "Quickterm Theme Switcher Redesign",
+                            sensitive: true, evidence: .programStatus))
+        XCTAssertEqual(recorder.lastContent?.body, "")
+    }
+
     /// The subtitle names the pane the way the user addresses it, and never carries the
     /// terminal's own title.
     func testSubtitleNamesThePaneByItsHandle() throws {

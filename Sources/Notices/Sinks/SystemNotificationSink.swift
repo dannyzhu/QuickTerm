@@ -465,12 +465,15 @@ final class SystemNotificationSink: NSObject, NoticeSink, UNUserNotificationCent
         return L("notice.system.subtitle-named", handle, clamped)
     }
 
-    /// `never` | `composed` (the default: only text QuickTerm wrote itself) | `always`.
+    /// `never` | `composed` (the default: text QuickTerm wrote itself, plus agent status
+    /// descriptions) | `always`.
     private func bodyToShow(_ notice: Notice) -> String? {
         guard let body = notice.body else { return nil }
         switch settings().systemBody {
         case "always": return body
-        case "composed": return notice.bodySensitive ? nil : body
+        case "composed":
+            if case .agent = notice.source { return body }
+            return notice.bodySensitive ? nil : body
         default: return nil
         }
     }
