@@ -131,6 +131,10 @@ enum AgentStateReducer {
 
     // MARK: 1. Hooks and reports are authoritative
 
+    private static func nonGenericTitle(_ raw: String?, rules: AgentRules) -> String? {
+        AgentSessionTitle.nonGeneric(raw, agentName: rules.name, processNames: rules.process)
+    }
+
     private static func reduceHook(_ payload: AgentEventPayload, rules: AgentRules,
                                    current: AgentStatus?, now: Date) -> AgentReduction {
         guard let tag = rules.tag(for: payload) else {
@@ -140,6 +144,9 @@ enum AgentStateReducer {
             guard var status = current else { return AgentReduction(status: nil, kind: .none) }
             status.lastHookAt = now
             if let session = rules.fields.first(rules.fields.session, in: payload) {
+                if status.sessionID != nil && status.sessionID != session {
+                    status.sessionTitle = nil
+                }
                 status.sessionID = session
             }
             return AgentReduction(status: status, kind: .none)
@@ -150,7 +157,12 @@ enum AgentStateReducer {
             // so native OSC 7501 program-status reports remain authoritative.
             let session = rules.fields.first(rules.fields.session, in: payload)
             if var status = current {
-                if let session { status.sessionID = session }
+                if let session {
+                    if status.sessionID != nil && status.sessionID != session {
+                        status.sessionTitle = nil
+                    }
+                    status.sessionID = session
+                }
                 return AgentReduction(status: status, kind: .none)
             }
             guard let session else { return AgentReduction(status: nil, kind: .none) }
@@ -173,15 +185,20 @@ enum AgentStateReducer {
             return AgentReduction(status: nil, kind: current == nil ? .none : .released,
                                   released: ReleasedSession(agent: rules.id, session: session, at: now))
         case .state(let state, let detail):
+            let hookSession = rules.fields.first(rules.fields.session, in: payload)
+            let inheritedTitle = (hookSession != nil && current?.sessionID != nil
+                                  && hookSession != current?.sessionID)
+                ? nil : current?.sessionTitle
             var status = AgentStatus(
                 agent: rules.id, name: rules.name, state: state, detail: detail,
                 tool: rules.fields.first(rules.fields.tool, in: payload),
                 message: rules.fields.first(rules.fields.summary, in: payload)
                     ?? rules.fields.first(rules.fields.message, in: payload),
                 since: now, evidence: .hook,
-                sessionID: rules.fields.first(rules.fields.session, in: payload) ?? current?.sessionID,
+                sessionID: hookSession ?? current?.sessionID,
                 lastHookAt: now, seenByScan: current?.seenByScan ?? false,
-                progress: current?.progress)
+                progress: current?.progress,
+                sessionTitle: inheritedTitle)
             return settle(&status, current: current, now: now)
         }
     }
@@ -196,7 +213,8 @@ enum AgentStateReducer {
             },
             tool: nil, message: message, since: now, evidence: .report,
             sessionID: current?.sessionID, lastHookAt: now,
-            seenByScan: current?.seenByScan ?? false, progress: current?.progress)
+            seenByScan: current?.seenByScan ?? false, progress: current?.progress,
+            sessionTitle: current?.sessionTitle)
         return settle(&status, current: current, now: now)
     }
 
@@ -226,7 +244,8 @@ enum AgentStateReducer {
                 agent: rules.id, name: rules.name, state: state, detail: detail,
                 tool: nil, message: body.isEmpty ? nil : body, since: now, evidence: .notification,
                 sessionID: current?.sessionID, lastHookAt: current?.lastHookAt,
-                seenByScan: current?.seenByScan ?? false)
+                seenByScan: current?.seenByScan ?? false,
+                sessionTitle: current?.sessionTitle)
             return settle(&status, current: current, now: now)
         }
     }
@@ -256,9 +275,21 @@ enum AgentStateReducer {
         let report = record.report
         let gone = report.state == .clear
         let message = report.message.map(ProgramStatusReport.displayText).flatMap { $0.isEmpty ? nil : $0 }
+        let (state, detail) = ProgramStatusMapper.state(of: report)
+        let inferredSessionTitle: String? = {
+            if !gone, let reportTitle = nonGenericTitle(report.title, rules: rules) {
+                return reportTitle
+            }
+            if !gone, rules.id == "antigravity", state == .working || state == .done,
+               let msgTitle = nonGenericTitle(message, rules: rules) {
+                return msgTitle
+            }
+            return mine?.sessionTitle
+        }()
         if var status = mine, status.lastHookAt != nil {
             status.progress = gone ? nil : report.progress
             if !gone, let message { status.message = message }
+            if let inferredSessionTitle { status.sessionTitle = inferredSessionTitle }
             return AgentReduction(status: status, kind: status == mine ? .none : .annotated)
         }
         if mine == nil, let current, current.evidence != .process || gone {
@@ -273,16 +304,17 @@ enum AgentStateReducer {
             return AgentReduction(status: nil, kind: .released,
                                   released: ReleasedSession(agent: rules.id, session: mine.sessionID, at: now))
         }
-        let (state, detail) = ProgramStatusMapper.state(of: report)
         var status = AgentStatus(
             agent: rules.id, name: rules.name, state: state, detail: detail,
             tool: nil, message: message, since: now, evidence: .programStatus,
             sessionID: mine?.sessionID, lastHookAt: nil,
-            seenByScan: mine?.seenByScan ?? false, progress: report.progress)
+            seenByScan: mine?.seenByScan ?? false, progress: report.progress,
+            sessionTitle: inferredSessionTitle)
         let settled = settle(&status, current: mine, now: now)
-        // A progress step or a new message is worth a redraw, never a notice.
+        // A progress step, a new message, or a new session title is worth a redraw, never a notice.
         if settled.kind == .none, let mine,
-           mine.progress != status.progress || mine.message != status.message {
+           mine.progress != status.progress || mine.message != status.message
+            || mine.sessionTitle != status.sessionTitle {
             return AgentReduction(status: settled.status, kind: .annotated)
         }
         return settled

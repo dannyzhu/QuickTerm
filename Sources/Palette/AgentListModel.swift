@@ -9,7 +9,26 @@ struct AgentPickerItem: Identifiable, Equatable {
     let workspaceNumber: Int      // 1-based
     let paneNumber: Int           // 1-based within its workspace
     let customTitle: String?
+    let sessionTitle: String?
     let status: AgentStatus
+
+    init(paneID: UUID,
+         screenNumber: Int,
+         showScreenPrefix: Bool,
+         workspaceNumber: Int,
+         paneNumber: Int,
+         customTitle: String?,
+         sessionTitle: String? = nil,
+         status: AgentStatus) {
+        self.paneID = paneID
+        self.screenNumber = screenNumber
+        self.showScreenPrefix = showScreenPrefix
+        self.workspaceNumber = workspaceNumber
+        self.paneNumber = paneNumber
+        self.customTitle = customTitle
+        self.sessionTitle = sessionTitle
+        self.status = status
+    }
 
     var id: UUID { paneID }
 
@@ -60,7 +79,8 @@ struct AgentPickerItem: Identifiable, Equatable {
         } else if let msg {
             raw = msg
         } else {
-            raw = ""
+            raw = AgentSessionTitle.nonGeneric(sessionTitle ?? status.sessionTitle,
+                                               agentName: status.name) ?? ""
         }
 
         let cleaned = TitleRules.fromTypedInput(raw)
@@ -105,10 +125,17 @@ enum AgentListModel {
                 let panesInWorkspace = tiled + floats
 
                 for (offset, pane) in panesInWorkspace.enumerated() {
-                    guard let status = registry.status(pane: pane.id) else { continue }
+                    guard let status = registry.statusRefreshingSessionTitle(pane: pane.id) else { continue }
                     let title = titlesOn
                         ? TitleRules.clamp(pane.customTitle ?? "", to: PaneTitleBadge.maxCharacters)
                         : nil
+                    let processNames = registry.rules[status.agent]?.process ?? []
+                    let sessionTitle = AgentSessionTitle.resolve(
+                        terminalTitle: pane.terminalReportedTitle,
+                        status: status,
+                        processNames: processNames,
+                        cwd: pane.workingDirectory
+                    )
                     result.append(AgentPickerItem(
                         paneID: pane.id,
                         screenNumber: controller.screenIndex + 1,
@@ -116,6 +143,7 @@ enum AgentListModel {
                         workspaceNumber: w + 1,
                         paneNumber: offset + 1,
                         customTitle: title,
+                        sessionTitle: sessionTitle,
                         status: status
                     ))
                 }

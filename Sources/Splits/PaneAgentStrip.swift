@@ -136,6 +136,16 @@ struct PaneAgentStrip: View {
         return TitleRules.clamp(surfaceView.customTitle ?? "", to: PaneTitleBadge.maxCharacters)
     }
 
+    private func resolvedSessionTitle(for status: AgentStatus) -> String? {
+        let processNames = AgentRegistry.shared.rules[status.agent]?.process ?? []
+        return AgentSessionTitle.resolve(
+            terminalTitle: surfaceView.terminalReportedTitle,
+            status: status,
+            processNames: processNames,
+            cwd: surfaceView.workingDirectory
+        )
+    }
+
     /// `AgentRegistry.shared.settings` read live rather than cached, the same way `PaneChrome`
     /// reads `notices.settings.paneMark`: the keys hot-reload, and this way a changed colour or a
     /// flipped switch takes hold on this pane's next redraw.
@@ -192,10 +202,12 @@ struct PaneAgentStrip: View {
         if case .agent(let status)? = winner {
             // One schedule drives both the spinner and the elapsed time, and it only exists while
             // the bar is on screen: an idle agent ticks once a second, a working one four times.
+            let sessionTitle = resolvedSessionTitle(for: status)
             TimelineView(.periodic(from: status.since,
                                    by: status.state == .working ? Metrics.spinnerPeriod
                                                                 : Metrics.tickPeriod)) { context in
-                bar(Model.make(status: status, now: context.date, title: title), rect: rect)
+                bar(Model.make(status: status, now: context.date, title: title,
+                               sessionTitle: sessionTitle), rect: rect)
             }
         } else if case .program(let record)? = winner {
             // A program's record ticks exactly like an agent in the same state.
@@ -394,17 +406,26 @@ extension PaneAgentStrip.Model {
     /// agent's name always follows it (so you still see *which* agent), and the state comes last. A
     /// title that is already the agent's name is not repeated.
     static func make(status: AgentStatus, now: Date, title: String? = nil,
+                     sessionTitle: String? = nil,
                      language: AppLanguage = Localization.shared.language) -> Self {
         let elapsed = max(0, now.timeIntervalSince(status.since))
         let clamped = TitleRules.clamp(title ?? "", to: PaneTitleBadge.maxCharacters)
-        let lead = (clamped != nil && clamped != status.name)
-            ? "\(clamped!) · \(status.name)" : status.name
+        let hasCustomTitle = clamped != nil && clamped != status.name
+        let lead = hasCustomTitle ? "\(clamped!) · \(status.name)" : status.name
         var text = "\(lead) · \(status.localizedStateText)"
+        let hasTool = !(status.tool ?? "").isEmpty
+        let hasProgress = status.progress != nil
         // The tool **name** may be shown; the agent's own words follow a colon, and are the only
         // part of this line that could carry a command anybody typed.
         if let tool = status.tool, !tool.isEmpty { text += " · \(tool)" }
         if let progress = status.progress { text += " · \(progress)%" }
-        if let message = status.message, !message.isEmpty { text += ": \(message)" }
+        if let message = status.message, !message.isEmpty {
+            text += ": \(message)"
+        } else if !hasCustomTitle && !hasTool && !hasProgress,
+                  let fallback = AgentSessionTitle.nonGeneric(sessionTitle ?? status.sessionTitle,
+                                                              agentName: status.name) {
+            text += ": \(fallback)"
+        }
         return Self(
             glyph: glyph(for: status.state, elapsed: elapsed),
             // The one title rulebook, here too: no control characters reach a line drawn over a

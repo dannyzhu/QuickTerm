@@ -529,4 +529,60 @@ final class PaneAgentStripTests: XCTestCase {
         XCTAssertEqual(view.programRecords.first?.report.progress, 100)
         XCTAssertTrue(scheduled.isEmpty)
     }
+
+    // MARK: Session title fallback
+
+    func testSessionTitleAppearsWhenActiveDescriptionIsEmpty() {
+        let idle = status(.idle)
+        XCTAssertEqual(
+            PaneAgentStrip.Model.make(status: idle, now: since, sessionTitle: "Fix auth timeout",
+                                      language: .en).text,
+            "Claude Code · Idle: Fix auth timeout"
+        )
+
+        var withStatusTitle = status(.done)
+        withStatusTitle.sessionTitle = "Refactor layout"
+        XCTAssertEqual(
+            PaneAgentStrip.Model.make(status: withStatusTitle, now: since, language: .en).text,
+            "Claude Code · Finished: Refactor layout"
+        )
+
+        let thinking = status(.working, detail: .thinking)
+        XCTAssertEqual(
+            PaneAgentStrip.Model.make(status: thinking, now: since, sessionTitle: "Design review",
+                                      language: .en).text,
+            "Claude Code · Thinking: Design review"
+        )
+    }
+
+    func testExplicitTitleOrLiveDetailsSuppressSessionTitleFallback() {
+        let idle = status(.idle)
+        XCTAssertEqual(
+            PaneAgentStrip.Model.make(status: idle, now: since, title: "build",
+                                      sessionTitle: "Fix auth timeout", language: .en).text,
+            "build · Claude Code · Idle"
+        )
+
+        let withTool = status(.working, detail: .tool, tool: "Bash")
+        XCTAssertEqual(
+            PaneAgentStrip.Model.make(status: withTool, now: since,
+                                      sessionTitle: "Fix auth timeout", language: .en).text,
+            "Claude Code · Running · Bash"
+        )
+
+        let withMessage = status(.blocked, detail: .input, message: "Proceed?")
+        XCTAssertEqual(
+            PaneAgentStrip.Model.make(status: withMessage, now: since,
+                                      sessionTitle: "Fix auth timeout", language: .en).text,
+            "Claude Code · Waiting for input: Proceed?"
+        )
+
+        var withProgress = status(.working)
+        withProgress.progress = 50
+        XCTAssertEqual(
+            PaneAgentStrip.Model.make(status: withProgress, now: since,
+                                      sessionTitle: "Fix auth timeout", language: .en).text,
+            "Claude Code · Running · 50%"
+        )
+    }
 }

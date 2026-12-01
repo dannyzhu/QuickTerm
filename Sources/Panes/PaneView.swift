@@ -50,6 +50,9 @@ class PaneView: NSView, ObservableObject, Identifiable, PaneCodable {
     /// go on the border. This hook exists so that `PaneChrome` does not have to reach into
     /// SurfaceView's internal state.
     var customTitle: String? { nil }
+    /// Raw title reported by the terminal over OSC 0/2, independent of whether a custom control
+    /// title is pinned. Non-terminal panes return nil.
+    var terminalReportedTitle: String? { nil }
     /// Directory a newly created terminal inherits (terminal = the pwd from OSC 7; browser = nil).
     var workingDirectory: String? { nil }
     /// Whether closing needs a confirmation (terminal: a child process is still running).

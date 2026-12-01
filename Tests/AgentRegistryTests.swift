@@ -1378,5 +1378,107 @@ final class AgentRegistryTests: XCTestCase {
             hookEventName: "Login")), pane: pane.id).noticePosted)
         XCTAssertEqual(center.notice(id: id)?.title, L("program-status.notice.auth", "Auth"))
     }
+
+    func testSessionHookPopulatesLocalSessionTitleAndPublishesToPaneWithoutStateEvent() throws {
+        let agyRule = """
+        id = "antigravity"
+        name = "Antigravity"
+        process = ["agy", "antigravity"]
+
+        [fields]
+        session = "$.session_id"
+
+        [hooks]
+        SessionStart  = "session"
+        PreInvocation = "session"
+        """
+        useProgramStore()
+        registry.reloadRulesForTesting([try AgentRules.parse(agyRule)])
+        registry.settings.enabled = ["antigravity"]
+        let sessionID = "11111111-1111-4111-8111-111111111111"
+        var currentTitle = "Initial Session Title"
+        registry.sessionTitleLookup = { agent, sid in
+            agent == "antigravity" && sid == sessionID ? currentTitle : nil
+        }
+
+        let pane = try addPane()
+        send(report(.idle, app: "antigravity"), pane.id)
+        XCTAssertNil(pane.view.agentStatus?.sessionTitle)
+
+        let seqBefore = ControlEventBus.shared.seq
+        let outcome = registry.apply(
+            .hook(agent: "antigravity",
+                  payload: AgentEventPayload(hookEventName: "PreInvocation", sessionID: sessionID)),
+            pane: pane.id
+        )
+        XCTAssertFalse(outcome.changed, "session hook must not emit a state transition event")
+        XCTAssertEqual(ControlEventBus.shared.seq, seqBefore)
+        XCTAssertEqual(registry.status(pane: pane.id)?.sessionTitle, "Initial Session Title")
+        XCTAssertEqual(pane.view.agentStatus?.sessionTitle, "Initial Session Title")
+
+        // Simulate /rename updating local metadata while idle; explicit refresh updates both
+        // registry and pane status.
+        currentTitle = "Renamed While Idle"
+        let refreshed = registry.statusRefreshingSessionTitle(pane: pane.id)
+        XCTAssertEqual(refreshed?.sessionTitle, "Renamed While Idle")
+        XCTAssertEqual(pane.view.agentStatus?.sessionTitle, "Renamed While Idle")
+    }
+
+    func testAntigravityDiscoversSessionIDAndTitleFromPresenceLockWithoutHooks() throws {
+        let agyRule = """
+        id = "antigravity"
+        name = "Antigravity"
+        process = ["agy", "antigravity"]
+
+        [fields]
+        session = "$.session_id"
+
+        [hooks]
+        SessionStart  = "session"
+        PreInvocation = "session"
+        """
+        useProgramStore()
+        registry.reloadRulesForTesting([try AgentRules.parse(agyRule)])
+        registry.settings.enabled = ["antigravity"]
+
+        let firstSession = "46eb04ed-562c-4e9d-abf2-18b448862788"
+        let secondSession = "77777777-7777-4777-8777-777777777777"
+        var activeSession: String? = nil
+        var titles: [String: String] = [
+            firstSession: "test name",
+            secondSession: "second thread"
+        ]
+        registry.activeSessionLookup = { agent, pids in
+            guard agent == "antigravity", pids == [7777] else { return nil }
+            return activeSession
+        }
+        registry.sessionTitleLookup = { agent, sid in
+            agent == "antigravity" ? titles[sid] : nil
+        }
+
+        let pane = try addPane()
+        // Fresh agy starts idle with no session id and no hooks fired yet.
+        send(report(.idle, app: "antigravity"), pane.id)
+        var presence = AgentPresence.empty
+        presence.add(pid: 7777, rules: ["antigravity"])
+        registry.apply(.processes(presence), pane: pane.id)
+        XCTAssertNil(pane.view.agentStatus?.sessionID)
+        XCTAssertNil(pane.view.agentStatus?.sessionTitle)
+
+        // User runs `/rename` -> `test name` before any prompt: presence lock appears, no hook fires.
+        activeSession = firstSession
+        let refreshed = registry.statusRefreshingSessionTitle(pane: pane.id)
+        XCTAssertEqual(refreshed?.sessionID, firstSession)
+        XCTAssertEqual(refreshed?.sessionTitle, "test name")
+        XCTAssertEqual(pane.view.agentStatus?.sessionID, firstSession)
+        XCTAssertEqual(pane.view.agentStatus?.sessionTitle, "test name")
+
+        // Switching conversations via `/resume` is picked up on the next process scan pass too.
+        activeSession = secondSession
+        registry.apply(.processes(presence), pane: pane.id)
+        XCTAssertEqual(registry.status(pane: pane.id)?.sessionID, secondSession)
+        XCTAssertEqual(registry.status(pane: pane.id)?.sessionTitle, "second thread")
+        XCTAssertEqual(pane.view.agentStatus?.sessionTitle, "second thread")
+    }
 }
 

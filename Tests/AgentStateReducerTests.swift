@@ -438,4 +438,43 @@ final class AgentStateReducerTests: XCTestCase {
         XCTAssertEqual(second.status?.sessionID, secondID)
         XCTAssertNil(second.status?.lastHookAt)
     }
+
+    func testAntigravityRetainsWorkingSessionTitleAcrossIdleAndClearsOnSessionChange() throws {
+        let agyRules = try AgentRules.parse(Self.antigravityText)
+        let firstID = "11111111-1111-4111-8111-111111111111"
+        let secondID = "22222222-2222-4222-8222-222222222222"
+
+        let started = AgentStateReducer.reduce(
+            .hook(agent: "antigravity",
+                  payload: AgentEventPayload(hookEventName: "SessionStart", sessionID: firstID)),
+            rules: agyRules, current: nil, now: now)
+        let working = AgentStateReducer.reduce(
+            programRecord(.working, message: "Quickterm Theme Switcher Redesign", at: 1),
+            rules: agyRules, current: started.status, now: now.addingTimeInterval(1))
+        XCTAssertEqual(working.status?.sessionTitle, "Quickterm Theme Switcher Redesign")
+
+        let idle = AgentStateReducer.reduce(
+            programRecord(.idle, message: nil, at: 2),
+            rules: agyRules, current: working.status, now: now.addingTimeInterval(2))
+        XCTAssertEqual(idle.status?.state, .idle)
+        XCTAssertNil(idle.status?.message)
+        XCTAssertEqual(idle.status?.sessionTitle, "Quickterm Theme Switcher Redesign")
+
+        let switched = AgentStateReducer.reduce(
+            .hook(agent: "antigravity",
+                  payload: AgentEventPayload(hookEventName: "PreInvocation", sessionID: secondID)),
+            rules: agyRules, current: idle.status, now: now.addingTimeInterval(3))
+        XCTAssertEqual(switched.status?.sessionID, secondID)
+        XCTAssertNil(switched.status?.sessionTitle)
+    }
+
+    func testProgramStatusReportTitlePopulatesSessionTitle() throws {
+        let agyRules = try AgentRules.parse(Self.antigravityText)
+        let withTitle = PaneSignal.programStatus(ProgramStatusStore.Record(
+            report: ProgramStatusReport(state: .idle, kind: nil, progress: nil, id: [],
+                                        app: "antigravity", title: "Named Thread", message: nil),
+            foregroundGroup: 100, updatedAt: now))
+        let result = AgentStateReducer.reduce(withTitle, rules: agyRules, current: nil, now: now)
+        XCTAssertEqual(result.status?.sessionTitle, "Named Thread")
+    }
 }

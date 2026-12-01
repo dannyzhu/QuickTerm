@@ -258,6 +258,7 @@ extension Ghostty {
         // QuickTerm: the title on the border honors only the "taken over" state; a title the shell
         // reports over OSC does not count.
         override var customTitle: String? { hasControlTitle ? title : nil }
+        override var terminalReportedTitle: String? { titleFromTerminal ?? title }
         // QuickTerm: before the shell reports OSC 7, inherit the directory we started it with
         // rather than nil (which would silently open a new terminal in $HOME).
         override var workingDirectory: String? { pwd ?? initialWorkingDirectory }
@@ -1368,6 +1369,9 @@ extension Ghostty {
             // so it can add a notice but never silence one. Before any translation, so a dead key
             // or a key the engine swallows still counts as the user acting.
             NoticeCenter.noteKeyDown(in: self)
+            if event.keyCode == 36 || event.keyCode == 76 {
+                AgentRegistry.shared.noteReturnPressed(pane: self.id)
+            }
 
             // And the other half of a banner click: the routing held focus on this pane against
             // focus-follows-mouse (the cursor is parked where the banner was). The user typing

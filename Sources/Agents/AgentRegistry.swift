@@ -73,6 +73,11 @@ final class AgentRegistry: NoticeSink {
     /// means posting **the same thing again**, origin included, not a fresh guess.
     private var lastAlarm: [UUID: NoticeRequest] = [:]
     private var rearmTimers: [UUID: DispatchWorkItem] = [:]
+    /// Debounced local session-title refresh timers (e.g. after pressing Return for `/rename`).
+    private var titleRefreshTimers: [UUID: [DispatchWorkItem]] = [:]
+    /// Short delayed scan timers after pressing Return in an agent-less shell pane so newly
+    /// launched CLIs (like `agy --conversation=...`) are detected right away.
+    private var launchScanTimers: [UUID: DispatchWorkItem] = [:]
     /// Agents we have already asked about installing hooks for, this launch.
     private var askedThisLaunch: Set<String> = []
     /// Accepted resume offers waiting to seed their session id onto the resumed agent's first
@@ -104,6 +109,15 @@ final class AgentRegistry: NoticeSink {
     /// assigns this when it installs itself; until then a scan request is a no-op, which is
     /// exactly right for a build without one.
     var scanTrigger: () -> Void = {}
+
+    /// Injectable local session-title lookup `(agentID, sessionID) -> title?`. Defaults to a
+    /// no-op so unit tests never touch the host user's home directory; `attach` wires it to
+    /// `AgentSessionTitle.lookupLocalTitle`.
+    var sessionTitleLookup: (String, String) -> String? = { _, _ in nil }
+
+    /// Injectable active session-id lookup `(agentID, candidatePIDs) -> sessionID?`. Defaults to a
+    /// no-op in unit tests; `attach` wires it to `AgentSessionTitle.lookupActiveSessionID`.
+    var activeSessionLookup: (String, [pid_t]) -> String? = { _, _ in nil }
 
     private var locator: NoticeLocating
     private let center: NoticeCenter
@@ -161,6 +175,12 @@ final class AgentRegistry: NoticeSink {
     /// Idempotent, and called right after the notification centre is attached.
     func attach(locator: NoticeLocating, userRuleDirectory: URL? = AgentRulesLoader.defaultUserDirectory) {
         self.locator = locator
+        sessionTitleLookup = { agent, sessionID in
+            AgentSessionTitle.lookupLocalTitle(agent: agent, sessionID: sessionID)
+        }
+        activeSessionLookup = { agent, pids in
+            AgentSessionTitle.lookupActiveSessionID(agent: agent, pids: pids)
+        }
         if rules.isEmpty {
             install(AgentRulesLoader.load(userDirectory: userRuleDirectory).rules)
         }
@@ -207,11 +227,132 @@ final class AgentRegistry: NoticeSink {
         resumedSessions.removeAll()
         for timer in rearmTimers.values { timer.cancel() }
         rearmTimers.removeAll()
+        for timers in titleRefreshTimers.values { timers.forEach { $0.cancel() } }
+        titleRefreshTimers.removeAll()
+        for timer in launchScanTimers.values { timer.cancel() }
+        launchScanTimers.removeAll()
     }
 
     // MARK: Reading
 
     func status(pane: UUID) -> AgentStatus? { statuses[pane] }
+
+    /// Refreshes the pane's local session id and session title and publishes to the pane if either
+    /// changed. Used when opening the running-agents picker and after Return in an Antigravity pane.
+    @discardableResult
+    func statusRefreshingSessionTitle(pane: UUID) -> AgentStatus? {
+        guard let current = statuses[pane] else { return nil }
+        var refreshed: AgentStatus? = current
+        refreshSessionTitle(&refreshed, pane: pane)
+        guard let updated = refreshed else { return nil }
+        if updated != current {
+            statuses[pane] = updated
+            locator.locate(pane)?.pane.setAgentStatus(updated)
+        }
+        return updated
+    }
+
+    /// Responds to a Return key press in a terminal pane: refreshes an active Antigravity pane's
+    /// local session title (e.g. after `/rename`), or triggers a quick process scan when no agent
+    /// is tracked yet so launching `agy --conversation=...` is picked up right away.
+    func noteReturnPressed(pane: UUID) {
+        if let status = statuses[pane], status.agent == "antigravity" {
+            scheduleSessionTitleRefresh(pane: pane)
+        } else if statuses[pane] == nil, !AppDelegate.isRunningTests {
+            launchScanTimers.removeValue(forKey: pane)?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.launchScanTimers[pane] = nil
+                    self.scanTrigger()
+                }
+            }
+            launchScanTimers[pane] = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: item)
+        }
+    }
+
+    /// Schedules debounced local session-id and title lookups for an Antigravity pane so `/rename`
+    /// updates `PaneAgentStrip` shortly after pressing Return (including before any hook has fired)
+    /// without background polling.
+    func scheduleSessionTitleRefresh(pane: UUID, delays: [TimeInterval] = [0.25, 0.9]) {
+        guard let status = statuses[pane], status.agent == "antigravity" else { return }
+        titleRefreshTimers.removeValue(forKey: pane)?.forEach { $0.cancel() }
+        var scheduled: [DispatchWorkItem] = []
+        for delay in delays {
+            var item: DispatchWorkItem?
+            item = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if let finished = item {
+                        self.titleRefreshTimers[pane]?.removeAll { $0 === finished }
+                        if self.titleRefreshTimers[pane]?.isEmpty == true {
+                            self.titleRefreshTimers[pane] = nil
+                        }
+                    }
+                    _ = self.statusRefreshingSessionTitle(pane: pane)
+                }
+            }
+            if let work = item {
+                scheduled.append(work)
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+            }
+        }
+        titleRefreshTimers[pane] = scheduled
+    }
+
+    private func candidatePIDs(for agent: String, pane: UUID) -> [pid_t] {
+        var found = presence[pane]?.pids(for: agent) ?? []
+        if found.isEmpty, let rule = rules[agent], !rule.process.isEmpty {
+            let allowed = Set(rule.process)
+            var roots: [pid_t] = []
+            if let paneView = locator.locate(pane)?.pane,
+               let fg = terminalProbe(paneView).foregroundGroup, fg > 0 {
+                roots.append(fg)
+            }
+            for fg in programStatus.records(pane: pane).compactMap(\.foregroundGroup) where fg > 0 {
+                if !roots.contains(fg) { roots.append(fg) }
+            }
+            var visited = Set<pid_t>()
+            var frontier = roots
+            for depth in 0...2 where !frontier.isEmpty {
+                var next: [pid_t] = []
+                for pid in frontier where visited.insert(pid).inserted {
+                    if let path = ProcessScan.executablePath(of: pid),
+                       allowed.contains((path as NSString).lastPathComponent) {
+                        found.insert(pid)
+                    }
+                    if depth < 2 {
+                        next.append(contentsOf: ProcessScan.children(of: pid))
+                    }
+                }
+                frontier = next
+            }
+        }
+        return found.sorted()
+    }
+
+    private func refreshSessionTitle(_ status: inout AgentStatus?, pane: UUID) {
+        guard var current = status else { return }
+        let pids = candidatePIDs(for: current.agent, pane: pane)
+        if !pids.isEmpty,
+           let liveSession = activeSessionLookup(current.agent, pids),
+           AgentResume.isValidSessionID(liveSession),
+           current.sessionID != liveSession {
+            current.sessionTitle = nil
+            current.sessionID = liveSession
+            status = current
+        }
+        guard let sessionID = current.sessionID, !sessionID.isEmpty else { return }
+        if let resolved = sessionTitleLookup(current.agent, sessionID),
+           let clean = AgentSessionTitle.nonGeneric(
+               resolved, agentName: current.name,
+               processNames: rules[current.agent]?.process ?? []
+           ) {
+            current.sessionTitle = clean
+            status = current
+        }
+    }
 
     /// Every pane with a status, in no particular order — `agents list` walks addressable panes
     /// and looks each one up, so the order of this is not on the wire.
@@ -310,10 +451,17 @@ final class AgentRegistry: NoticeSink {
             // scan just confirmed): kept in the registry, never published, so nothing redraws.
             // A `SessionEnd` for a session nobody had heard of lands here too, and still says
             // its stragglers are not news.
+            let beforePaneStatus = locator.locate(pane)?.pane.agentStatus
             if !reduction.straggler {
                 applyResumedSession(&reduction.status, pane: pane, released: false)
+                refreshSessionTitle(&reduction.status, pane: pane)
             }
-            if let status = reduction.status { statuses[pane] = status }
+            if let status = reduction.status {
+                statuses[pane] = status
+                if status.sessionTitle != beforePaneStatus?.sessionTitle {
+                    locator.locate(pane)?.pane.setAgentStatus(status)
+                }
+            }
             remember(reduction.released, pane: pane, now: now)
             maybeOfferHookInstall(rules, pane: pane, reduction: reduction)
             return (AgentApplyOutcome(status: reduction.status), .none, reduction.straggler)
@@ -323,6 +471,7 @@ final class AgentRegistry: NoticeSink {
             // the tool name and the better evidence; the alarm already on screen is about this
             // very prompt and is left exactly as it is.
             applyResumedSession(&reduction.status, pane: pane, released: false)
+            refreshSessionTitle(&reduction.status, pane: pane)
             writeStatus(reduction.status, pane: pane)
             return (AgentApplyOutcome(status: reduction.status), .evidenceUpgrade, false)
 
@@ -342,6 +491,7 @@ final class AgentRegistry: NoticeSink {
             }
 
             applyResumedSession(&reduction.status, pane: pane, released: reduction.kind == .released)
+            refreshSessionTitle(&reduction.status, pane: pane)
 
             // A session that ended stays ended for the grace window; a live status written for
             // an agent ends its own tombstone, and only its own — unless the scan wrote it: the
@@ -356,6 +506,10 @@ final class AgentRegistry: NoticeSink {
             var outcome = AgentApplyOutcome(status: reduction.status, changed: true)
             let before = current
             writeStatus(reduction.status, pane: pane)
+            if before == nil, let created = reduction.status,
+               created.agent == "antigravity", created.sessionTitle == nil {
+                scheduleSessionTitleRefresh(pane: pane, delays: [0.3, 0.9, 2.0])
+            }
             emit(reduction.status, pane: pane, released: reduction.kind == .released, before: before)
             handleNeedsUser(signal: signal, rules: rules, before: before, after: reduction.status,
                             pane: pane, origin: origin, outcome: &outcome)
@@ -661,6 +815,8 @@ final class AgentRegistry: NoticeSink {
         lastAlarm[pane] = nil
         resumedSessions[pane] = nil
         rearmTimers.removeValue(forKey: pane)?.cancel()
+        titleRefreshTimers.removeValue(forKey: pane)?.forEach { $0.cancel() }
+        launchScanTimers.removeValue(forKey: pane)?.cancel()
         programStatus.paneClosed(pane)
     }
 
@@ -848,6 +1004,10 @@ final class AgentRegistry: NoticeSink {
         }
         var reduction = AgentStateReducer.reduce(signal, rules: rules, current: current, now: now)
         applyResumedSession(&reduction.status, pane: pane, released: reduction.kind == .released)
+        refreshSessionTitle(&reduction.status, pane: pane)
+        if current == nil, reduction.status != nil {
+            scanTrigger()
+        }
         switch reduction.kind {
         case .none:
             if let status = reduction.status { statuses[pane] = status }

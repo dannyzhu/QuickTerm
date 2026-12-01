@@ -78,11 +78,14 @@ struct AgentStatus: Equatable {
     var seenByScan: Bool
     /// 0–100, from an OSC 7501 report; nil when no report gave one (spec decision 12).
     var progress: Int?
+    /// Human-readable session/conversation name (from OSC 7501 or local session metadata), used as
+    /// a fallback when the live action description is empty.
+    var sessionTitle: String?
 
     init(agent: String, name: String, state: AgentState, detail: AgentDetail? = nil,
          tool: String? = nil, message: String? = nil, since: Date, evidence: NoticeEvidence,
          sessionID: String? = nil, lastHookAt: Date? = nil, seenByScan: Bool = false,
-         progress: Int? = nil) {
+         progress: Int? = nil, sessionTitle: String? = nil) {
         self.agent = agent
         self.name = name
         self.state = state
@@ -95,6 +98,7 @@ struct AgentStatus: Equatable {
         self.lastHookAt = lastHookAt
         self.seenByScan = seenByScan
         self.progress = progress
+        self.sessionTitle = sessionTitle
     }
 
     /// This pane is waiting for a human. An error known only from a program-status report is

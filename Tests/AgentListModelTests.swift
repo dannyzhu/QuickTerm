@@ -192,4 +192,54 @@ final class AgentListModelTests: XCTestCase {
             XCTAssertEqual(row.glyph, strip.glyph)
         }
     }
+
+    // MARK: Session title fallback
+
+    func testDescriptionFallsBackToSessionTitleWhenEmpty() {
+        let fromItem = AgentPickerItem(
+            paneID: UUID(),
+            screenNumber: 1,
+            showScreenPrefix: false,
+            workspaceNumber: 4,
+            paneNumber: 4,
+            customTitle: nil,
+            sessionTitle: "Review plan | Voxen-MyGo",
+            status: makeStatus(name: "Codex", state: .idle)
+        ).formatted(now: since, language: .en)
+        XCTAssertEqual(fromItem.descriptionText, "Review plan | Voxen-MyGo")
+
+        var statusWithTitle = makeStatus(name: "Antigravity", state: .idle)
+        statusWithTitle.sessionTitle = "Quickterm Theme Switcher Redesign"
+        let fromStatus = makeItem(status: statusWithTitle).formatted(now: since, language: .en)
+        XCTAssertEqual(fromStatus.descriptionText, "Quickterm Theme Switcher Redesign")
+
+        // Explicit customTitle, tool, progress, or message takes precedence.
+        let withCustomTitle = AgentPickerItem(
+            paneID: UUID(), screenNumber: 1, showScreenPrefix: false,
+            workspaceNumber: 1, paneNumber: 1,
+            customTitle: "api-server",
+            sessionTitle: "Fix auth timeout",
+            status: makeStatus(state: .idle)
+        ).formatted(now: since, language: .en)
+        XCTAssertEqual(withCustomTitle.descriptionText, "api-server")
+
+        let withTool = AgentPickerItem(
+            paneID: UUID(), screenNumber: 1, showScreenPrefix: false,
+            workspaceNumber: 1, paneNumber: 1,
+            customTitle: nil,
+            sessionTitle: "Fix auth timeout",
+            status: makeStatus(state: .working, detail: .tool, tool: "Bash")
+        ).formatted(now: since, language: .en)
+        XCTAssertEqual(withTool.descriptionText, "Bash")
+
+        // Session title matching agent name falls back to em dash.
+        let sameAsAgent = AgentPickerItem(
+            paneID: UUID(), screenNumber: 1, showScreenPrefix: false,
+            workspaceNumber: 1, paneNumber: 1,
+            customTitle: nil,
+            sessionTitle: "Claude Code",
+            status: makeStatus(name: "Claude Code", state: .idle)
+        ).formatted(now: since, language: .en)
+        XCTAssertEqual(sameAsAgent.descriptionText, "—")
+    }
 }
