@@ -1283,7 +1283,7 @@ extension WorkspaceTests {
         c.perform(.newTerminal)
         let a = try XCTUnwrap(c.paneList.first)
         RunLoop.main.run(until: Date().addingTimeInterval(0.5))
-        // Cmd+Shift+K clears the screen: with a terminal focused it is consumed and the engine runs
+        // Cmd+K clears the screen: with a terminal focused it is consumed and the engine runs
         // clear_screen (true means the action was valid and has run).
         XCTAssertTrue(MainWindowController.consumes(.clearTerminal, focusedPane: a))
         XCTAssertTrue(c.clearTarget === a, "the clear target is the focused terminal")

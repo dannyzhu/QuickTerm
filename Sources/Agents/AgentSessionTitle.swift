@@ -202,24 +202,17 @@ enum AgentSessionTitle {
     }
 
     /// Inspects open vnode descriptors of `pids` to find an active Antigravity conversation lock
-    /// (`~/.gemini/antigravity-cli/presence/<conversationId>.lock`). Allows discovering the live
+    /// (`~/.gemini/antigravity-cli/presence/<conversationId>.lock`) or open conversation database
+    /// (`~/.gemini/antigravity-cli/conversations/<conversationId>.db`). Allows discovering the live
     /// session ID even before any hook fires (e.g. fresh `agy` + `/rename` before the first turn,
     /// or sessions started before hooks were installed).
     static func lookupActiveSessionID(agent: String, pids: [pid_t],
                                       homeDirectory: URL) -> String? {
         guard agent == "antigravity", !pids.isEmpty else { return nil }
-        let presenceURL = homeDirectory.appendingPathComponent(".gemini/antigravity-cli/presence",
-                                                               isDirectory: true)
-        let standardDir = presenceURL.standardizedFileURL.path
-        let resolvedDir: String = {
-            if let rp = Darwin.realpath(standardDir, nil) {
-                defer { Darwin.free(rp) }
-                return String(cString: rp)
-            }
-            return presenceURL.resolvingSymlinksInPath().path
-        }()
-        let resolvedPrefix = resolvedDir.hasSuffix("/") ? resolvedDir : resolvedDir + "/"
-        let standardPrefix = standardDir.hasSuffix("/") ? standardDir : standardDir + "/"
+        let baseURL = homeDirectory.appendingPathComponent(".gemini/antigravity-cli",
+                                                           isDirectory: true)
+        let presencePrefixes = directoryPrefixes(for: baseURL.appendingPathComponent("presence", isDirectory: true))
+        let conversationPrefixes = directoryPrefixes(for: baseURL.appendingPathComponent("conversations", isDirectory: true))
 
         let fdStride = MemoryLayout<proc_fdinfo>.stride
         let vnodeSize = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
@@ -233,7 +226,8 @@ enum AgentSessionTitle {
             guard actual > 0 else { continue }
             let count = Int(actual) / fdStride
 
-            var matches: [(fd: Int32, sessionID: String)] = []
+            var lockMatches: [(fd: Int32, sessionID: String)] = []
+            var dbMatches: [(fd: Int32, sessionID: String)] = []
             for i in 0..<count where fds[i].proc_fdtype == PROX_FDTYPE_VNODE {
                 var vinfo = vnode_fdinfowithpath()
                 let read = proc_pidfdinfo(pid, fds[i].proc_fd, PROC_PIDFDVNODEPATHINFO,
@@ -244,24 +238,107 @@ enum AgentSessionTitle {
                         String(cString: $0)
                     }
                 }
-                guard path.hasSuffix(".lock") else { continue }
-                let suffix: Substring
-                if path.hasPrefix(resolvedPrefix) {
-                    suffix = path.dropFirst(resolvedPrefix.count)
-                } else if path.hasPrefix(standardPrefix) {
-                    suffix = path.dropFirst(standardPrefix.count)
-                } else {
-                    continue
+                if let stem = matchSessionStem(path: path, prefixes: presencePrefixes, suffix: ".lock") {
+                    lockMatches.append((fd: fds[i].proc_fd, sessionID: stem))
+                } else if let stem = matchSessionStem(path: path, prefixes: conversationPrefixes, suffix: ".db") {
+                    dbMatches.append((fd: fds[i].proc_fd, sessionID: stem))
                 }
-                let stem = String(suffix.dropLast(".lock".count))
-                guard !stem.contains("/"), AgentResume.isValidSessionID(stem) else { continue }
-                matches.append((fd: fds[i].proc_fd, sessionID: stem))
             }
-            if let newest = matches.max(by: { $0.fd < $1.fd }) {
+            if let newest = lockMatches.max(by: { $0.fd < $1.fd }) {
+                return newest.sessionID
+            }
+            if let newest = dbMatches.max(by: { $0.fd < $1.fd }) {
                 return newest.sessionID
             }
         }
         return nil
+    }
+
+    private static func directoryPrefixes(for url: URL) -> [String] {
+        let standardDir = url.standardizedFileURL.path
+        let resolvedDir: String = {
+            if let rp = Darwin.realpath(standardDir, nil) {
+                defer { Darwin.free(rp) }
+                return String(cString: rp)
+            }
+            return url.resolvingSymlinksInPath().path
+        }()
+        let resolvedPrefix = resolvedDir.hasSuffix("/") ? resolvedDir : resolvedDir + "/"
+        let standardPrefix = standardDir.hasSuffix("/") ? standardDir : standardDir + "/"
+        return resolvedPrefix == standardPrefix ? [resolvedPrefix] : [resolvedPrefix, standardPrefix]
+    }
+
+    private static func matchSessionStem(path: String, prefixes: [String], suffix: String) -> String? {
+        guard path.hasSuffix(suffix) else { return nil }
+        for prefix in prefixes where path.hasPrefix(prefix) {
+            let tail = path.dropFirst(prefix.count)
+            let stem = String(tail.dropLast(suffix.count))
+            if !stem.contains("/"), AgentResume.isValidSessionID(stem) {
+                return stem
+            }
+        }
+        return nil
+    }
+
+    /// Reads the live process `argv` of `pids` to recover a session ID passed at launch (e.g.
+    /// `agy --conversation=<uuid>`), which Antigravity loads in idle/inactive mode without opening
+    /// a `presence/<uuid>.lock` file until the first turn.
+    static func lookupLaunchSessionID(agent: String, pids: [pid_t]) -> String? {
+        guard agent == "antigravity", !pids.isEmpty else { return nil }
+        for pid in pids where pid > 0 {
+            if let args = ProcessScan.arguments(of: pid),
+               let sessionID = parseLaunchSessionID(arguments: args, agent: agent) {
+                return sessionID
+            }
+        }
+        return nil
+    }
+
+    /// Extracts an Antigravity session ID from a shell command title (e.g. zsh `preexec` OSC 2
+    /// `"agy --conversation=<uuid>"`) as an immediate startup fallback before process scan completes.
+    static func parseLaunchSessionID(terminalCommand: String?, agent: String,
+                                     processNames: [String]) -> String? {
+        guard agent == "antigravity", let terminalCommand else { return nil }
+        let cleaned = ProgramStatusReport.displayText(terminalCommand)
+        guard !cleaned.isEmpty,
+              isAgentCommandInvocation(cleaned, processNames: processNames) else {
+            return nil
+        }
+        let tokens = cleaned.split(whereSeparator: \.isWhitespace).map(String.init)
+        return parseLaunchSessionID(arguments: tokens, agent: agent)
+    }
+
+    /// Extracts a session ID passed via Antigravity CLI flags (`--conversation`, `--resume`, `-r`).
+    static func parseLaunchSessionID(arguments: [String], agent: String) -> String? {
+        guard agent == "antigravity", !arguments.isEmpty else { return nil }
+        let valueFlags: Set<String> = ["--conversation", "-conversation", "--resume", "-resume", "-r"]
+        let eqPrefixes = ["--conversation=", "-conversation=", "--resume=", "-resume=", "-r="]
+
+        var idx = 0
+        while idx < arguments.count {
+            let arg = arguments[idx]
+            for prefix in eqPrefixes where arg.hasPrefix(prefix) {
+                let raw = stripMatchingQuotes(String(arg.dropFirst(prefix.count)))
+                if AgentResume.isValidSessionID(raw) { return raw }
+            }
+            if valueFlags.contains(arg), idx + 1 < arguments.count {
+                let raw = stripMatchingQuotes(arguments[idx + 1])
+                if AgentResume.isValidSessionID(raw) { return raw }
+                idx += 2
+                continue
+            }
+            idx += 1
+        }
+        return nil
+    }
+
+    private static func stripMatchingQuotes(_ text: String) -> String {
+        guard text.count >= 2,
+              let first = text.first, let last = text.last,
+              (first == "\"" && last == "\"") || (first == "'" && last == "'") else {
+            return text
+        }
+        return String(text.dropFirst().dropLast())
     }
 
     @MainActor

@@ -280,10 +280,6 @@ enum AgentStateReducer {
             if !gone, let reportTitle = nonGenericTitle(report.title, rules: rules) {
                 return reportTitle
             }
-            if !gone, rules.id == "antigravity", state == .working || state == .done,
-               let msgTitle = nonGenericTitle(message, rules: rules) {
-                return msgTitle
-            }
             return mine?.sessionTitle
         }()
         if var status = mine, status.lastHookAt != nil {

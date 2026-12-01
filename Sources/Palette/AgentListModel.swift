@@ -44,6 +44,7 @@ struct AgentPickerItem: Identifiable, Equatable {
         var agentName: String
         var glyph: String
         var stateText: String
+        var sessionNameText: String
         var descriptionText: String
         var elapsedText: String
         var role: Role
@@ -58,33 +59,62 @@ struct AgentPickerItem: Identifiable, Equatable {
     func formatted(now: Date, language: AppLanguage = Localization.shared.language) -> FormattedRow {
         let stripModel = PaneAgentStrip.Model.make(status: status, now: now, language: language)
 
-        var headParts: [String] = []
-        if let t = customTitle, !t.isEmpty, t != status.name {
-            headParts.append(t)
+        let cleanCustom = customTitle
+            .map(TitleRules.fromTypedInput)
+            .flatMap { ($0.isEmpty || $0.caseInsensitiveCompare(status.name) == .orderedSame) ? nil : $0 }
+        let cleanSession = AgentSessionTitle.nonGeneric(sessionTitle ?? status.sessionTitle,
+                                                        agentName: status.name)
+
+        let rawName: String
+        if let cleanCustom, let cleanSession {
+            if cleanCustom.caseInsensitiveCompare(cleanSession) == .orderedSame {
+                rawName = cleanSession
+            } else {
+                rawName = TitleRules.fromTypedInput("\(cleanCustom) · \(cleanSession)")
+            }
+        } else if let cleanCustom {
+            rawName = cleanCustom
+        } else if let cleanSession {
+            rawName = cleanSession
+        } else {
+            rawName = ""
         }
+        let sessionNameText = rawName.isEmpty ? "—" : rawName
+
+        var taskHeadParts: [String] = []
         if let tool = status.tool, !tool.isEmpty {
-            headParts.append(tool)
+            taskHeadParts.append(tool)
         }
         if let p = status.progress {
-            headParts.append("\(p)%")
+            taskHeadParts.append("\(p)%")
         }
-        let head = headParts.joined(separator: " · ")
-        let msg = status.message.flatMap { $0.isEmpty ? nil : $0 }
+        let head = taskHeadParts.joined(separator: " · ")
 
-        let raw: String
+        let cleanedMsg = status.message
+            .map(TitleRules.fromTypedInput)
+            .flatMap { $0.isEmpty ? nil : $0 }
+        let isDuplicateOfName: Bool = {
+            guard let cleanedMsg else { return false }
+            if cleanedMsg.caseInsensitiveCompare(sessionNameText) == .orderedSame { return true }
+            if let cleanSession, cleanedMsg.caseInsensitiveCompare(cleanSession) == .orderedSame {
+                return true
+            }
+            return false
+        }()
+        let msg = isDuplicateOfName ? nil : cleanedMsg
+
+        let rawTask: String
         if !head.isEmpty, let msg {
-            raw = "\(head): \(msg)"
+            rawTask = "\(head): \(msg)"
         } else if !head.isEmpty {
-            raw = head
+            rawTask = head
         } else if let msg {
-            raw = msg
+            rawTask = msg
         } else {
-            raw = AgentSessionTitle.nonGeneric(sessionTitle ?? status.sessionTitle,
-                                               agentName: status.name) ?? ""
+            rawTask = ""
         }
-
-        let cleaned = TitleRules.fromTypedInput(raw)
-        let descriptionText = cleaned.isEmpty ? "—" : cleaned
+        let cleanedTask = TitleRules.fromTypedInput(rawTask)
+        let descriptionText = cleanedTask.isEmpty ? "—" : cleanedTask
 
         let role: Role = switch status.state {
         case .blocked, .error: .alert
@@ -98,6 +128,7 @@ struct AgentPickerItem: Identifiable, Equatable {
             agentName: status.name,
             glyph: stripModel.glyph,
             stateText: status.localizedStateText,
+            sessionNameText: sessionNameText,
             descriptionText: descriptionText,
             elapsedText: stripModel.elapsed,
             role: role
@@ -186,59 +217,91 @@ struct AgentPickerListView: View {
             TimelineView(.periodic(from: .now, by: 0.25)) { context in
                 ScrollViewReader { proxy in
                     ScrollView {
-                        VStack(spacing: 0) {
-                            ForEach(Array(model.agentItems.enumerated()), id: \.offset) { index, item in
-                                let row = item.formatted(now: context.date, language: language)
-                                rowView(index: index, item: item, row: row)
-                                    .id(index)
-                            }
-                        }
+                        rowsStack(now: context.date, language: language)
                     }
-                    .frame(maxHeight: 420)
-                    .onAppear { proxy.scrollTo(model.panelSelection) }
+                    .frame(maxHeight: 440, alignment: .top)
+                    .onAppear { proxy.scrollTo(model.panelSelection, anchor: .top) }
                     .onChange(of: model.panelSelection) { _, sel in proxy.scrollTo(sel) }
                 }
             }
         }
     }
 
-    private func rowView(index: Int, item: AgentPickerItem,
-                         row: AgentPickerItem.FormattedRow) -> some View {
-        let isSelected = model.panelSelection == index
-        return HStack(spacing: 12) {
-            Text(row.location)
-                .frame(minWidth: item.showScreenPrefix ? 78 : 50, alignment: .leading)
-                .foregroundStyle(theme.accent)
-
-            Text(row.agentName)
-                .frame(width: 110, alignment: .leading)
-                .lineLimit(1)
-
-            Text("\(row.glyph) \(row.stateText)")
-                .frame(width: 100, alignment: .leading)
-                .lineLimit(1)
-                .foregroundStyle(stateColor(for: row.role))
-
-            Text(row.descriptionText)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .foregroundStyle(theme.foreground.opacity(row.descriptionText == "—" ? 0.35 : 0.82))
-
-            Text(row.elapsedText)
-                .font(.custom("Monaco", size: 12))
-                .foregroundStyle(theme.foreground.opacity(0.5))
-                .fixedSize()
+    private func rowsStack(now: Date, language: AppLanguage) -> some View {
+        VStack(spacing: 0) {
+            ForEach(Array(model.agentItems.enumerated()), id: \.offset) { index, item in
+                if index > 0 {
+                    Rectangle()
+                        .fill(theme.foreground.opacity(0.06))
+                        .frame(height: 1)
+                }
+                let row = item.formatted(now: now, language: language)
+                rowView(index: index, item: item, row: row, language: language)
+                    .id(index)
+            }
         }
-        .font(.custom("Monaco", size: 13))
-        .padding(.vertical, 8)
-        .padding(.horizontal, 14)
-        .background(isSelected ? theme.foreground.opacity(0.08) : .clear)
+    }
+
+    private func rowView(index: Int, item: AgentPickerItem,
+                         row: AgentPickerItem.FormattedRow,
+                         language: AppLanguage) -> some View {
+        let isSelected = model.panelSelection == index
+        let statusWidth: CGFloat = language == .zh ? 108 : 168
+        let metaWidth: CGFloat = item.showScreenPrefix ? 96 : 88
+
+        return HStack(alignment: .center, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("\(row.glyph) \(row.stateText)")
+                    .font(.custom("Monaco", size: 13))
+                    .lineLimit(1)
+                    .foregroundStyle(stateColor(for: row.role))
+
+                Text(row.agentName)
+                    .font(.custom("Monaco", size: 12))
+                    .lineLimit(1)
+                    .foregroundStyle(theme.foreground.opacity(0.55))
+            }
+            .frame(width: statusWidth, alignment: .leading)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(row.sessionNameText)
+                    .font(.custom("Monaco", size: 13))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .foregroundStyle(theme.foreground.opacity(row.sessionNameText == "—" ? 0.35 : 0.95))
+
+                Text(row.descriptionText)
+                    .font(.custom("Monaco", size: 12))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .foregroundStyle(theme.foreground.opacity(row.descriptionText == "—" ? 0.32 : 0.70))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(row.elapsedText)
+                    .font(.custom("Monaco", size: 12))
+                    .lineLimit(1)
+                    .foregroundStyle(theme.foreground.opacity(0.55))
+
+                Text(row.location)
+                    .font(.custom("Monaco", size: 11))
+                    .lineLimit(1)
+                    .foregroundStyle(theme.foreground.opacity(0.35))
+            }
+            .frame(width: metaWidth, alignment: .leading)
+        }
+        .padding(.vertical, 9)
+        .padding(.leading, 18)
+        .padding(.trailing, 14)
+        .background(isSelected ? theme.foreground.opacity(0.11) : .clear)
         .overlay(alignment: .leading) {
             if isSelected {
-                Rectangle()
+                RoundedRectangle(cornerRadius: 1.75)
                     .fill(row.role == .alert ? theme.alert : theme.accent)
-                    .frame(width: 2)
+                    .frame(width: 3.5)
+                    .padding(.vertical, 7)
+                    .padding(.leading, 6)
             }
         }
         .contentShape(Rectangle())

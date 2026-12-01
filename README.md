@@ -22,7 +22,7 @@ QuickTerm puts the feel of [Omarchy](https://omarchy.org)'s Hyprland desktop ins
 - **22 Omarchy themes** with all their wallpapers, hot-switched in under a frame; pick any image of your own as a background.
 - **Glass** — panes at 0.92 opacity over a continuous wallpaper, active pane composites to 0.98, inactive tiled panes get a frosted backdrop (text stays sharp). One key toggles it all off.
 - **Your Ghostty config just works** — fonts, cursor, scrollback, shell integration and terminal-level keybinds are read from `~/.config/ghostty/config`. QuickTerm only layers theme colours and padding on top.
-- **Everything rebindable** — every window-manager action is a key in `config.toml`; `Cmd+K` shows the live cheat sheet.
+- **Everything rebindable** — every window-manager action is a key in `config.toml`; `Cmd+Shift+K` shows the live cheat sheet.
 - **Browser panes with extensions** — `Cmd+B` opens a tabbed WebKit browser pane; Chrome/Firefox WebExtensions install straight from the Chrome Web Store or import from your local Chrome (macOS 15.4+).
 - **State restore** — layouts, floating panes, active workspace and each pane's working directory come back on launch.
 - **Scriptable, agent-ready** — a Unix-socket control plane and a `quickterm` CLI: query state, compose a whole workspace from one JSON spec, long-poll for events, or mount it as an MCP server. Reads are free, mutations are visible and undoable, destructive ones ask you first (see [Control plane](#control-plane-cli-and-ai-agents)).
@@ -160,7 +160,7 @@ All panels are centred, Walker-style: `↑`/`↓` to move, `Return` to choose, `
 
 - **Theme picker** (`Cmd+Ctrl+Shift+Space`) — name, a `light` tag on light themes, and an 8-colour swatch per theme.
 - **Background picker** (`Cmd+Ctrl+Space`) — 3-column thumbnail grid; `←`/`→` move one, `↑`/`↓` move a row. Press the same key again while it's open to jump to the next background. The last tile, **Choose image…**, opens a file dialog; the image is copied to `~/.config/quickterm/backgrounds/` and applied immediately. Your own images stay available across all themes.
-- **Keybinding cheat sheet** (`Cmd+K`) — generated from the live keymap, so it always reflects your overrides.
+- **Keybinding cheat sheet** (`Cmd+Shift+K`) — generated from the live keymap, so it always reflects your overrides.
 - **Main menu** (`Cmd+Alt+Space`) — New terminal · Themes · Backgrounds · Visible columns · Toggle bar · Toggle gaps · Toggle opacity · Keybindings · Settings · About.
 
 ### Settings reference
@@ -232,7 +232,7 @@ Every action below can be rebound in `config.toml` (see [Configuration](#configu
 | `Cmd+S` | `scratchpad` | Scratchpad terminal |
 | `Cmd+Shift+B` | `file-manager` | File manager ([yazi](https://github.com/sxyazi/yazi)) in a new pane, starting in the focused pane's directory; quitting in another directory opens a terminal there |
 | `Cmd+B` | `new-browser` | Browser pane (WebKit) opening `browser-home` |
-| `Cmd+Shift+K` | `clear-terminal` | Terminal pane only: clear the screen and scrollback (ghostty's `clear_screen`; `Cmd+K` is taken by the cheat sheet) |
+| `Cmd+K` | `clear-terminal` | Terminal pane only: clear the screen and scrollback (ghostty's `clear_screen`) |
 | `Cmd+Shift+L` / `Cmd+R` | `web-focus-address` / `web-reload` | Browser pane only: address bar / reload (other panes pass these keys through) |
 | `Cmd+Shift+[` / `Cmd+Shift+]` | `web-back` / `web-forward` | Browser pane only: history navigation |
 | `Cmd+=` / `Cmd+-` / `Cmd+0` | `web-zoom-in` / `web-zoom-out` / `web-zoom-reset` | Browser pane only: page zoom (terminal font size keys are untouched) |
@@ -246,14 +246,14 @@ Every action below can be rebound in `config.toml` (see [Configuration](#configu
 | `Cmd+Ctrl+Space` | `next-background` | Background picker / next background |
 | `Cmd+Backspace` | `toggle-opacity` | Transparency on/off |
 | `Cmd+Shift+Backspace` | `toggle-gaps` | Gaps on/off |
-| `Cmd+K` | `keybind-help` | Cheat sheet |
+| `Cmd+Shift+K` | `keybind-help` | Cheat sheet |
 | `Cmd+Alt+Space` | `main-menu` | Main menu |
 | `Cmd+,` | `open-settings` | Open `config.toml` (and your ghostty config if present) |
 | `Ctrl+Cmd+F` / `Cmd+Esc` | `toggle-fullscreen` / `exit-fullscreen` | Non-native fullscreen (hides Dock and menu bar) |
 
-Two deliberate deviations from Omarchy: resizing uses `Cmd+Ctrl+arrows` because `Cmd+-`/`Cmd+=` are font-size keys in every macOS terminal, and `Cmd+K` is the cheat sheet rather than "clear screen" — clearing is `Cmd+Shift+K` (`clear-terminal`, rebindable like everything else).
+Two deliberate deviations from Omarchy: resizing uses `Cmd+Ctrl+arrows` because `Cmd+-`/`Cmd+=` are font-size keys in every macOS terminal, and `Cmd+K` clears the terminal (`clear-terminal`) rather than opening the cheat sheet — the cheat sheet is `Cmd+Shift+K` (`keybind-help`, rebindable like everything else).
 
-The Shell and Pane menus in the macOS menu bar show the default shortcuts for a few actions; the labels don't follow rebinds, but the shortcuts themselves obey `[keybinds]` (an unbound or rebound combo no longer fires from the menu). The cheat sheet (`Cmd+K`) always reflects the live map.
+The Shell and Pane menus in the macOS menu bar show the default shortcuts for a few actions; the labels don't follow rebinds, but the shortcuts themselves obey `[keybinds]` (an unbound or rebound combo no longer fires from the menu). The cheat sheet (`Cmd+Shift+K`) always reflects the live map.
 
 ## Control plane (CLI and AI agents)
 
@@ -509,7 +509,7 @@ Drop-in agent instructions: copy [`docs/agents/AGENTS.quickterm.md`](docs/agents
 # encrypt = true             # encrypt saved content with AES-GCM, the key in the login keychain
 # agent-resume = true        # offer to resume an AI agent that was still running in a pane at quit
 
-[keybinds]                  # action = "modifiers+key"; "none" unbinds. Action ids: Cmd+K
+[keybinds]                  # action = "modifiers+key"; "none" unbinds. Action ids: Cmd+Shift+K
 # new-terminal = "cmd+return"
 # toggle-float = "cmd+shift+t"
 # file-manager = "cmd+shift+b"

@@ -4,7 +4,7 @@ import SwiftUI
 enum OverlayPanel: Equatable {
     case themes
     case backgrounds
-    case keybindings   // Cmd+K cheat sheet
+    case keybindings   // Cmd+Shift+K cheat sheet
     case menu          // Cmd+Alt+Space main menu
     case agents
 }
@@ -87,7 +87,7 @@ struct OverlayPanelView: View {
 
     private var panelWidth: CGFloat {
         switch model.activePanel {
-        case .agents: 680
+        case .agents: 700
         case .keybindings: 560
         default: 420
         }

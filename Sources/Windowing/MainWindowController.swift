@@ -444,8 +444,8 @@ final class MainWindowController: BaseTerminalController {
             guard Self.consumes(hit.action, focusedPane: target) else { return event }
             if hit.action == .clearTerminal {
                 // The engine did not perform it (alt screen), so per ghostty's performable
-                // semantics the key goes to the program. We cannot `return event` here: the Shift+
-                // Cmd+K key equivalent on the Shell menu would swallow it again.
+                // semantics the key goes to the program. We cannot `return event` here: the Cmd+K
+                // key equivalent on the Shell menu would swallow it again.
                 if !self.clearFocusedTerminal(), let surface = self.clearTarget { surface.keyDown(with: event) }
                 return nil
             }

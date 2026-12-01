@@ -342,11 +342,12 @@ final class AgentStateReducerTests: XCTestCase {
     private func programRecord(_ state: ProgramStatusReport.State,
                                kind: ProgramStatusReport.Kind? = nil,
                                app: String = "antigravity",
+                               title: String? = nil,
                                message: String? = nil,
                                at offset: TimeInterval) -> PaneSignal {
         .programStatus(ProgramStatusStore.Record(
             report: ProgramStatusReport(state: state, kind: kind, progress: nil, id: [],
-                                        app: app, title: nil, message: message),
+                                        app: app, title: title, message: message),
             foregroundGroup: 100, updatedAt: now.addingTimeInterval(offset)))
     }
 
@@ -439,7 +440,7 @@ final class AgentStateReducerTests: XCTestCase {
         XCTAssertNil(second.status?.lastHookAt)
     }
 
-    func testAntigravityRetainsWorkingSessionTitleAcrossIdleAndClearsOnSessionChange() throws {
+    func testAntigravityRetainsSessionTitleAcrossStatesWithoutPromotingMessages() throws {
         let agyRules = try AgentRules.parse(Self.antigravityText)
         let firstID = "11111111-1111-4111-8111-111111111111"
         let secondID = "22222222-2222-4222-8222-222222222222"
@@ -448,14 +449,33 @@ final class AgentStateReducerTests: XCTestCase {
             .hook(agent: "antigravity",
                   payload: AgentEventPayload(hookEventName: "SessionStart", sessionID: firstID)),
             rules: agyRules, current: nil, now: now)
-        let working = AgentStateReducer.reduce(
-            programRecord(.working, message: "Quickterm Theme Switcher Redesign", at: 1),
+
+        // A done/working reply message without a title stays in `message` and must not be
+        // promoted into `sessionTitle`.
+        let doneReplyOnly = AgentStateReducer.reduce(
+            programRecord(.done, message: "All tasks completed. How can I help?", at: 1),
             rules: agyRules, current: started.status, now: now.addingTimeInterval(1))
+        XCTAssertEqual(doneReplyOnly.status?.message, "All tasks completed. How can I help?")
+        XCTAssertNil(doneReplyOnly.status?.sessionTitle)
+
+        // An explicit report title populates `sessionTitle` and survives subsequent `idle` and
+        // `done` messages without being overwritten by reply text.
+        let working = AgentStateReducer.reduce(
+            programRecord(.working, title: "Quickterm Theme Switcher Redesign",
+                          message: "Running build", at: 2),
+            rules: agyRules, current: doneReplyOnly.status, now: now.addingTimeInterval(2))
         XCTAssertEqual(working.status?.sessionTitle, "Quickterm Theme Switcher Redesign")
+        XCTAssertEqual(working.status?.message, "Running build")
+
+        let doneWithReply = AgentStateReducer.reduce(
+            programRecord(.done, message: "Ready whenever you are.", at: 3),
+            rules: agyRules, current: working.status, now: now.addingTimeInterval(3))
+        XCTAssertEqual(doneWithReply.status?.sessionTitle, "Quickterm Theme Switcher Redesign")
+        XCTAssertEqual(doneWithReply.status?.message, "Ready whenever you are.")
 
         let idle = AgentStateReducer.reduce(
-            programRecord(.idle, message: nil, at: 2),
-            rules: agyRules, current: working.status, now: now.addingTimeInterval(2))
+            programRecord(.idle, message: nil, at: 4),
+            rules: agyRules, current: doneWithReply.status, now: now.addingTimeInterval(4))
         XCTAssertEqual(idle.status?.state, .idle)
         XCTAssertNil(idle.status?.message)
         XCTAssertEqual(idle.status?.sessionTitle, "Quickterm Theme Switcher Redesign")
@@ -463,7 +483,7 @@ final class AgentStateReducerTests: XCTestCase {
         let switched = AgentStateReducer.reduce(
             .hook(agent: "antigravity",
                   payload: AgentEventPayload(hookEventName: "PreInvocation", sessionID: secondID)),
-            rules: agyRules, current: idle.status, now: now.addingTimeInterval(3))
+            rules: agyRules, current: idle.status, now: now.addingTimeInterval(5))
         XCTAssertEqual(switched.status?.sessionID, secondID)
         XCTAssertNil(switched.status?.sessionTitle)
     }

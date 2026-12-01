@@ -231,7 +231,7 @@ final class WorkspaceModel: ObservableObject {
         }
     }
 
-    // The Cmd+K cheat sheet data (the controller fills it from the currently effective mapping when
+    // The Cmd+Shift+K cheat sheet data (the controller fills it from the currently effective mapping when
     // the panel opens)
     @Published var keybindingRows: [(combo: String, action: WMAction)] = []
 

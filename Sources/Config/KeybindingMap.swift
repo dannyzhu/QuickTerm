@@ -103,8 +103,8 @@ struct KeybindingMap {
         KeyCombo(key: "space", [.command, .control]): .backgroundMenu,
         KeyCombo(key: "backspace", .command): .toggleOpacity,
         KeyCombo(key: "backspace", [.command, .shift]): .toggleGaps,
-        KeyCombo(key: "k", .command): .keybindingHelp,
-        KeyCombo(key: "k", [.command, .shift]): .clearTerminal,   // ghostty's default Cmd+K is the cheat sheet
+        KeyCombo(key: "k", .command): .clearTerminal,
+        KeyCombo(key: "k", [.command, .shift]): .keybindingHelp,
         KeyCombo(key: "space", [.command, .option]): .mainMenu,
         KeyCombo(key: "s", .command): .scratchpad,
         KeyCombo(key: "f", [.command, .control]): .toggleFullscreen,
@@ -136,7 +136,7 @@ struct KeybindingMap {
         return nil
     }
 
-    /// Data source for the Cmd+K cheat sheet: action -> the combo rendered for display.
+    /// Data source for the Cmd+Shift+K cheat sheet: action -> the combo rendered for display.
     func displayBindings() -> [(combo: String, action: WMAction)] {
         map.map { (Self.describe($0.key), $0.value) }
             .sorted { $0.1.rawValue < $1.1.rawValue }

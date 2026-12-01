@@ -163,6 +163,43 @@ struct ProcessScan {
         return nil
     }
 
+    /// Decodes the `argc` command-line arguments (`argv[0..<argc]`) out of a `KERN_PROCARGS2` buffer.
+    static func arguments(in buffer: Data) -> [String] {
+        let bytes = [UInt8](buffer)
+        let header = MemoryLayout<Int32>.size
+        guard bytes.count > header else { return [] }
+
+        var argc = Int32(0)
+        withUnsafeMutableBytes(of: &argc) { destination in
+            for offset in 0..<header { destination[offset] = bytes[offset] }
+        }
+        guard argc > 0 else { return [] }
+
+        var index = header
+        // Skip the executable path and the NUL padding to the start of argv[0].
+        while index < bytes.count, bytes[index] != 0 { index += 1 }
+        while index < bytes.count, bytes[index] == 0 { index += 1 }
+
+        var result: [String] = []
+        result.reserveCapacity(min(Int(argc), 64))
+        var remaining = Int(argc)
+        while remaining > 0, index < bytes.count {
+            let start = index
+            while index < bytes.count, bytes[index] != 0 { index += 1 }
+            if let arg = String(bytes: bytes[start..<index], encoding: .utf8) {
+                result.append(arg)
+            }
+            index += 1
+            remaining -= 1
+        }
+        return result
+    }
+
+    /// Command-line arguments (`argv`) of `pid`, or nil if unreadable.
+    static func arguments(of pid: pid_t) -> [String]? {
+        argumentBuffer(of: pid).map(arguments(in:))
+    }
+
     // MARK: The real readings
 
     /// Every child of `pid`. Public API (`libproc.h`) and readable for any process of the same

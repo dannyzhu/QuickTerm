@@ -72,32 +72,35 @@ final class AgentListModelTests: XCTestCase {
         XCTAssertEqual(multi.formatted(now: since, language: .en).location, "S2·W1·P2")
     }
 
-    // MARK: Description formatting
+    // MARK: Session name & description formatting
 
     func testDescriptionDeduplicatesAndCombinesFields() {
         let now = since.addingTimeInterval(15)
 
-        // All head parts + message.
+        // Custom title goes to sessionNameText; tool, progress, and message go to descriptionText.
         let full = makeItem(
             customTitle: "api-server",
             status: makeStatus(tool: "Bash", message: "running unit tests", progress: 42)
         ).formatted(now: now, language: .en)
-        XCTAssertEqual(full.descriptionText, "api-server · Bash · 42%: running unit tests")
+        XCTAssertEqual(full.sessionNameText, "api-server")
+        XCTAssertEqual(full.descriptionText, "Bash · 42%: running unit tests")
         XCTAssertEqual(full.agentName, "Claude Code")
         XCTAssertEqual(full.elapsedText, "15s")
 
-        // Head parts only (no message).
+        // Task head parts only (no message).
         let headOnly = makeItem(
             customTitle: "frontend",
             status: makeStatus(tool: "Edit", progress: 80)
         ).formatted(now: now, language: .en)
-        XCTAssertEqual(headOnly.descriptionText, "frontend · Edit · 80%")
+        XCTAssertEqual(headOnly.sessionNameText, "frontend")
+        XCTAssertEqual(headOnly.descriptionText, "Edit · 80%")
 
-        // Message only (no customTitle, tool, or progress).
+        // Message only (no customTitle, sessionTitle, tool, or progress).
         let messageOnly = makeItem(
             customTitle: nil,
             status: makeStatus(message: "waiting for approval")
         ).formatted(now: now, language: .en)
+        XCTAssertEqual(messageOnly.sessionNameText, "—")
         XCTAssertEqual(messageOnly.descriptionText, "waiting for approval")
 
         // Custom title equal to agent name is omitted to avoid duplication.
@@ -105,6 +108,7 @@ final class AgentListModelTests: XCTestCase {
             customTitle: "Claude Code",
             status: makeStatus(name: "Claude Code", tool: "Read", message: "config.toml")
         ).formatted(now: now, language: .en)
+        XCTAssertEqual(sameAsName.sessionNameText, "—")
         XCTAssertEqual(sameAsName.descriptionText, "Read: config.toml")
 
         // Custom title equal to agent name with no other fields falls back to em dash.
@@ -112,6 +116,7 @@ final class AgentListModelTests: XCTestCase {
             customTitle: "Claude Code",
             status: makeStatus(name: "Claude Code")
         ).formatted(now: now, language: .en)
+        XCTAssertEqual(onlySameAsName.sessionNameText, "—")
         XCTAssertEqual(onlySameAsName.descriptionText, "—")
 
         // Empty / nil fields fall back to em dash.
@@ -119,16 +124,18 @@ final class AgentListModelTests: XCTestCase {
             customTitle: "",
             status: makeStatus(tool: "", message: "")
         ).formatted(now: now, language: .en)
+        XCTAssertEqual(empty.sessionNameText, "—")
         XCTAssertEqual(empty.descriptionText, "—")
 
-        // Control characters are stripped through TitleRules.fromTypedInput.
+        // Control characters are stripped through TitleRules.fromTypedInput on both lines.
         let dirty = makeItem(
             customTitle: "build\u{1B}[31m",
             status: makeStatus(message: "line1\nline2")
         ).formatted(now: now, language: .en)
-        XCTAssertFalse(dirty.descriptionText.contains("\u{1B}"))
+        XCTAssertFalse(dirty.sessionNameText.contains("\u{1B}"))
         XCTAssertFalse(dirty.descriptionText.contains("\n"))
-        XCTAssertEqual(dirty.descriptionText, "build[31m: line1line2")
+        XCTAssertEqual(dirty.sessionNameText, "build[31m")
+        XCTAssertEqual(dirty.descriptionText, "line1line2")
     }
 
     // MARK: Default selection
@@ -193,7 +200,7 @@ final class AgentListModelTests: XCTestCase {
         }
     }
 
-    // MARK: Session title fallback
+    // MARK: Session title & task deduplication
 
     func testDescriptionFallsBackToSessionTitleWhenEmpty() {
         let fromItem = AgentPickerItem(
@@ -206,14 +213,16 @@ final class AgentListModelTests: XCTestCase {
             sessionTitle: "Review plan | Voxen-MyGo",
             status: makeStatus(name: "Codex", state: .idle)
         ).formatted(now: since, language: .en)
-        XCTAssertEqual(fromItem.descriptionText, "Review plan | Voxen-MyGo")
+        XCTAssertEqual(fromItem.sessionNameText, "Review plan | Voxen-MyGo")
+        XCTAssertEqual(fromItem.descriptionText, "—")
 
         var statusWithTitle = makeStatus(name: "Antigravity", state: .idle)
         statusWithTitle.sessionTitle = "Quickterm Theme Switcher Redesign"
         let fromStatus = makeItem(status: statusWithTitle).formatted(now: since, language: .en)
-        XCTAssertEqual(fromStatus.descriptionText, "Quickterm Theme Switcher Redesign")
+        XCTAssertEqual(fromStatus.sessionNameText, "Quickterm Theme Switcher Redesign")
+        XCTAssertEqual(fromStatus.descriptionText, "—")
 
-        // Explicit customTitle, tool, progress, or message takes precedence.
+        // Distinct customTitle and sessionTitle are joined on the name line.
         let withCustomTitle = AgentPickerItem(
             paneID: UUID(), screenNumber: 1, showScreenPrefix: false,
             workspaceNumber: 1, paneNumber: 1,
@@ -221,8 +230,21 @@ final class AgentListModelTests: XCTestCase {
             sessionTitle: "Fix auth timeout",
             status: makeStatus(state: .idle)
         ).formatted(now: since, language: .en)
-        XCTAssertEqual(withCustomTitle.descriptionText, "api-server")
+        XCTAssertEqual(withCustomTitle.sessionNameText, "api-server · Fix auth timeout")
+        XCTAssertEqual(withCustomTitle.descriptionText, "—")
 
+        // Identical customTitle and sessionTitle are deduplicated on the name line.
+        let duplicateTitles = AgentPickerItem(
+            paneID: UUID(), screenNumber: 1, showScreenPrefix: false,
+            workspaceNumber: 1, paneNumber: 1,
+            customTitle: "Fix auth timeout",
+            sessionTitle: "Fix auth timeout",
+            status: makeStatus(state: .idle)
+        ).formatted(now: since, language: .en)
+        XCTAssertEqual(duplicateTitles.sessionNameText, "Fix auth timeout")
+        XCTAssertEqual(duplicateTitles.descriptionText, "—")
+
+        // Active tool sits on the description line while sessionTitle stays on the name line.
         let withTool = AgentPickerItem(
             paneID: UUID(), screenNumber: 1, showScreenPrefix: false,
             workspaceNumber: 1, paneNumber: 1,
@@ -230,7 +252,39 @@ final class AgentListModelTests: XCTestCase {
             sessionTitle: "Fix auth timeout",
             status: makeStatus(state: .working, detail: .tool, tool: "Bash")
         ).formatted(now: since, language: .en)
+        XCTAssertEqual(withTool.sessionNameText, "Fix auth timeout")
         XCTAssertEqual(withTool.descriptionText, "Bash")
+
+        // Status message repeating the session title is suppressed on the description line.
+        let duplicateMessage = AgentPickerItem(
+            paneID: UUID(), screenNumber: 1, showScreenPrefix: false,
+            workspaceNumber: 1, paneNumber: 1,
+            customTitle: nil,
+            sessionTitle: "Quickterm Theme Switcher Redesign",
+            status: makeStatus(
+                name: "Antigravity",
+                state: .working,
+                message: "Quickterm Theme Switcher Redesign"
+            )
+        ).formatted(now: since, language: .en)
+        XCTAssertEqual(duplicateMessage.sessionNameText, "Quickterm Theme Switcher Redesign")
+        XCTAssertEqual(duplicateMessage.descriptionText, "—")
+
+        // When a tool is also present, only the duplicated message is dropped.
+        let duplicateMessageWithTool = AgentPickerItem(
+            paneID: UUID(), screenNumber: 1, showScreenPrefix: false,
+            workspaceNumber: 1, paneNumber: 1,
+            customTitle: nil,
+            sessionTitle: "Quickterm Theme Switcher Redesign",
+            status: makeStatus(
+                name: "Antigravity",
+                state: .working,
+                tool: "Bash",
+                message: "Quickterm Theme Switcher Redesign"
+            )
+        ).formatted(now: since, language: .en)
+        XCTAssertEqual(duplicateMessageWithTool.sessionNameText, "Quickterm Theme Switcher Redesign")
+        XCTAssertEqual(duplicateMessageWithTool.descriptionText, "Bash")
 
         // Session title matching agent name falls back to em dash.
         let sameAsAgent = AgentPickerItem(
@@ -240,6 +294,7 @@ final class AgentListModelTests: XCTestCase {
             sessionTitle: "Claude Code",
             status: makeStatus(name: "Claude Code", state: .idle)
         ).formatted(now: since, language: .en)
+        XCTAssertEqual(sameAsAgent.sessionNameText, "—")
         XCTAssertEqual(sameAsAgent.descriptionText, "—")
     }
 }

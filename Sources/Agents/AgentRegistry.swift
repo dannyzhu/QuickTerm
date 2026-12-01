@@ -119,6 +119,10 @@ final class AgentRegistry: NoticeSink {
     /// no-op in unit tests; `attach` wires it to `AgentSessionTitle.lookupActiveSessionID`.
     var activeSessionLookup: (String, [pid_t]) -> String? = { _, _ in nil }
 
+    /// Injectable startup argv session-id lookup `(agentID, candidatePIDs) -> sessionID?`. Defaults
+    /// to a no-op in unit tests; `attach` wires it to `AgentSessionTitle.lookupLaunchSessionID`.
+    var launchSessionLookup: (String, [pid_t]) -> String? = { _, _ in nil }
+
     private var locator: NoticeLocating
     private let center: NoticeCenter
     /// The OSC 7501 records this registry reads (spec decision 10). The shared store in the app;
@@ -180,6 +184,9 @@ final class AgentRegistry: NoticeSink {
         }
         activeSessionLookup = { agent, pids in
             AgentSessionTitle.lookupActiveSessionID(agent: agent, pids: pids)
+        }
+        launchSessionLookup = { agent, pids in
+            AgentSessionTitle.lookupLaunchSessionID(agent: agent, pids: pids)
         }
         if rules.isEmpty {
             install(AgentRulesLoader.load(userDirectory: userRuleDirectory).rules)
@@ -342,6 +349,18 @@ final class AgentRegistry: NoticeSink {
             current.sessionTitle = nil
             current.sessionID = liveSession
             status = current
+        }
+        if current.sessionID == nil {
+            let launchSession = (!pids.isEmpty ? launchSessionLookup(current.agent, pids) : nil)
+                ?? AgentSessionTitle.parseLaunchSessionID(
+                    terminalCommand: locator.locate(pane)?.pane.terminalReportedTitle,
+                    agent: current.agent,
+                    processNames: rules[current.agent]?.process ?? []
+                )
+            if let launchSession, AgentResume.isValidSessionID(launchSession) {
+                current.sessionID = launchSession
+                status = current
+            }
         }
         guard let sessionID = current.sessionID, !sessionID.isEmpty else { return }
         if let resolved = sessionTitleLookup(current.agent, sessionID),
@@ -1045,6 +1064,10 @@ final class AgentRegistry: NoticeSink {
             // A progress step, a new message, or the same state from a better source: the strip
             // redraws (through the band throttle), nobody else hears about it.
             writeStatus(reduction.status, pane: pane, publish: false)
+            if let after = reduction.status, after.agent == "antigravity",
+               after.sessionTitle == nil, (current == nil || current?.state != after.state) {
+                scheduleSessionTitleRefresh(pane: pane, delays: [0.35, 1.0, 2.2])
+            }
             maybeOfferHookInstall(rules, pane: pane, reduction: reduction)
         case .changed, .released:
             remember(reduction.released, pane: pane, now: now)
@@ -1052,6 +1075,10 @@ final class AgentRegistry: NoticeSink {
                 tombstones[pane]?[status.agent] = nil
             }
             writeStatus(reduction.status, pane: pane, publish: false)
+            if let after = reduction.status, after.agent == "antigravity",
+               after.sessionTitle == nil, (current == nil || current?.state != after.state) {
+                scheduleSessionTitleRefresh(pane: pane, delays: [0.35, 1.0, 2.2])
+            }
             emit(reduction.status, pane: pane, released: reduction.kind == .released, before: current)
             if reduction.kind == .changed {
                 maybeOfferHookInstall(rules, pane: pane, reduction: reduction)

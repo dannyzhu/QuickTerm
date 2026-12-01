@@ -294,4 +294,72 @@ final class AgentSessionTitleTests: XCTestCase {
                                                     homeDirectory: tempHome)
         )
     }
+
+    func testProcessScanArgumentsDecodesProcArgs2Buffer() {
+        var data = Data()
+        var argc = Int32(3)
+        withUnsafeBytes(of: &argc) { data.append(contentsOf: $0) }
+        data.append(contentsOf: "/Users/Danny/.local/bin/agy".utf8)
+        data.append(contentsOf: [0, 0, 0]) // NUL padding
+        data.append(contentsOf: "agy".utf8)
+        data.append(0)
+        data.append(contentsOf: "--conversation=ec278d00-d2fb-49a8-89b0-30e26ef3ae8e".utf8)
+        data.append(0)
+        data.append(contentsOf: "--mode=auto".utf8)
+        data.append(0)
+        data.append(contentsOf: "HOME=/Users/Danny".utf8)
+        data.append(0)
+
+        XCTAssertEqual(
+            ProcessScan.arguments(in: data),
+            ["agy", "--conversation=ec278d00-d2fb-49a8-89b0-30e26ef3ae8e", "--mode=auto"]
+        )
+    }
+
+    func testParseLaunchSessionIDHandlesAntigravityResumeFlags() {
+        let id = "ec278d00-d2fb-49a8-89b0-30e26ef3ae8e"
+
+        XCTAssertEqual(
+            AgentSessionTitle.parseLaunchSessionID(
+                arguments: ["agy", "--conversation=\(id)"], agent: "antigravity"),
+            id
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.parseLaunchSessionID(
+                arguments: ["agy", "--conversation", id], agent: "antigravity"),
+            id
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.parseLaunchSessionID(
+                arguments: ["agy", "--resume=\(id)"], agent: "antigravity"),
+            id
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.parseLaunchSessionID(
+                arguments: ["agy", "-r", id], agent: "antigravity"),
+            id
+        )
+        XCTAssertNil(
+            AgentSessionTitle.parseLaunchSessionID(
+                arguments: ["agy", "--conversation=../bad"], agent: "antigravity")
+        )
+        XCTAssertNil(
+            AgentSessionTitle.parseLaunchSessionID(
+                arguments: ["codex", "--conversation=\(id)"], agent: "codex")
+        )
+
+        XCTAssertEqual(
+            AgentSessionTitle.parseLaunchSessionID(
+                terminalCommand: "agy --conversation=\(id)",
+                agent: "antigravity",
+                processNames: ["agy", "antigravity"]),
+            id
+        )
+        XCTAssertNil(
+            AgentSessionTitle.parseLaunchSessionID(
+                terminalCommand: "notes --conversation=\(id)",
+                agent: "antigravity",
+                processNames: ["agy", "antigravity"])
+        )
+    }
 }

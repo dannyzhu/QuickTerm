@@ -95,7 +95,7 @@ enum ConfigSection: String, CaseIterable, Codable {
             """
         case .keybinds:
             """
-            动作 = "modifier+key"；"none" 解绑。动作清单见 Cmd+K 速查表。
+            动作 = "modifier+key"；"none" 解绑。动作清单见 Cmd+Shift+K 速查表。
             """
         case .ghostty:
             """
@@ -135,7 +135,7 @@ enum ConfigSection: String, CaseIterable, Codable {
             """
         case .keybinds:
             """
-            action = "modifiers+key"; "none" unbinds. The action list is the Cmd+K cheat sheet.
+            action = "modifiers+key"; "none" unbinds. The action list is the Cmd+Shift+K cheat sheet.
             """
         case .ghostty:
             """
@@ -154,7 +154,7 @@ enum ConfigSection: String, CaseIterable, Codable {
             ["# new-terminal = \"cmd+return\"",
              "# file-manager = \"cmd+shift+b\"",
              "# new-browser = \"cmd+b\"",
-             "# clear-terminal = \"cmd+shift+k\"",
+             "# clear-terminal = \"cmd+k\"",
              "# goto-workspace-1 = \"cmd+1\""]
         case .ghostty:
             ["# cursor-style = block"]

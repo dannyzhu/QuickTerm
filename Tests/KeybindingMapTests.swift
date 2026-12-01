@@ -11,7 +11,7 @@ final class KeybindingMapTests: XCTestCase {
             ("return", .command, .newTerminal),
             ("b", [.command, .shift], .fileManager),
             ("b", .command, .newBrowser),
-            ("k", .command, .keybindingHelp), ("k", [.command, .shift], .clearTerminal),
+            ("k", .command, .clearTerminal), ("k", [.command, .shift], .keybindingHelp),
             ("r", .command, .webReload), ("l", [.command, .shift], .webFocusAddress),
             ("n", .command, .webNewTab), ("tab", .control, .webNextTab), ("tab", [.control, .shift], .webPrevTab),
             ("e", [.command, .shift], .webExtensions),
@@ -48,7 +48,7 @@ final class KeybindingMapTests: XCTestCase {
         XCTAssertTrue(MainWindowController.consumes(.newBrowser, focusedPane: nil))
         XCTAssertTrue(MainWindowController.consumes(.closePane, focusedPane: browser))
         // Terminal-only actions: pass through when a browser pane, or no pane at all, has focus
-        // (Cmd+Shift+K then belongs to the page).
+        // (Cmd+K then belongs to the page).
         XCTAssertTrue(WMAction.clearTerminal.terminalOnly)
         XCTAssertFalse(MainWindowController.consumes(.clearTerminal, focusedPane: browser))
         XCTAssertFalse(MainWindowController.consumes(.clearTerminal, focusedPane: nil))
@@ -58,20 +58,20 @@ final class KeybindingMapTests: XCTestCase {
     /// an action the focused pane does not consume, and must always fire when the item is clicked.
     @MainActor
     func testMenuShortcutRespectsKeymapAndConsumption() throws {
-        let cmdShiftK = try XCTUnwrap(NSEvent.keyEvent(
-            with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 0, windowNumber: 0,
-            context: nil, characters: "k", charactersIgnoringModifiers: "K", isARepeat: false, keyCode: 40))
+        let cmdK = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: 0,
+            context: nil, characters: "k", charactersIgnoringModifiers: "k", isARepeat: false, keyCode: 40))
         let bound = KeybindingMap()
         XCTAssertTrue(MainWindowController.menuShortcutAllowed(.clearTerminal, event: nil, keybindings: bound,
                                                                 focusedPane: nil), "clicked with the mouse")
-        XCTAssertFalse(MainWindowController.menuShortcutAllowed(.clearTerminal, event: cmdShiftK, keybindings: bound,
+        XCTAssertFalse(MainWindowController.menuShortcutAllowed(.clearTerminal, event: cmdK, keybindings: bound,
                                                                  focusedPane: BrowserPaneView(url: nil)),
                        "browser focused: clear-terminal must not run")
         let unbound = KeybindingMap(unbound: [.clearTerminal])
-        XCTAssertFalse(MainWindowController.menuShortcutAllowed(.clearTerminal, event: cmdShiftK, keybindings: unbound,
+        XCTAssertFalse(MainWindowController.menuShortcutAllowed(.clearTerminal, event: cmdK, keybindings: unbound,
                                                                  focusedPane: nil), "unbinding with none kills the menu shortcut")
         let rebound = KeybindingMap(overrides: [.clearTerminal: KeyCombo(key: "l", [.command, .shift])])
-        XCTAssertFalse(MainWindowController.menuShortcutAllowed(.clearTerminal, event: cmdShiftK, keybindings: rebound,
+        XCTAssertFalse(MainWindowController.menuShortcutAllowed(.clearTerminal, event: cmdK, keybindings: rebound,
                                                                  focusedPane: nil), "after a rebind the old combo no longer fires")
     }
 
@@ -96,8 +96,10 @@ final class KeybindingMapTests: XCTestCase {
         XCTAssertNil(map.action(key: "escape", modifiers: []), "bare Esc must pass through to the terminal")
         XCTAssertEqual(map.action(key: ",", modifiers: .command)?.action, .openSettings,
                        "Cmd+, = open the config (intercepted in the WM layer, no longer passed down to ghostty's open_config)")
-        XCTAssertEqual(map.action(key: "k", modifiers: .command)?.action, .keybindingHelp,
-                       "Cmd+K = the cheat sheet (faithful to Omarchy, deviation note 2)")
+        XCTAssertEqual(map.action(key: "k", modifiers: .command)?.action, .clearTerminal,
+                       "Cmd+K = clear screen")
+        XCTAssertEqual(map.action(key: "k", modifiers: [.command, .shift])?.action, .keybindingHelp,
+                       "Cmd+Shift+K = the cheat sheet")
         XCTAssertNil(map.action(key: "q", modifiers: .command), "Cmd+Q keeps its system behavior")
         XCTAssertNil(map.action(key: "w", modifiers: [.command, .shift]), "an undefined combo passes through")
     }

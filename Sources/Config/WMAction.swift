@@ -6,8 +6,7 @@ enum WMAction: String, CaseIterable {
     case newTerminal = "new-terminal"
     case fileManager = "file-manager"
     case newBrowser = "new-browser"
-    // Terminal panes only (passed through when a terminal is not focused): Cmd+K belongs to the
-    // cheat sheet, so clear-screen moved to Cmd+Shift+K
+    // Terminal panes only (passed through when a terminal is not focused)
     case clearTerminal = "clear-terminal"
     // Browser panes only (passed through to the terminal when a browser pane is not focused;
     // see MainWindowController's key monitor)
@@ -82,7 +81,7 @@ enum WMAction: String, CaseIterable {
     var isGotoWorkspace: Bool { rawValue.hasPrefix("goto-workspace-") }
     var isMoveToWorkspace: Bool { rawValue.hasPrefix("move-to-workspace-") }
 
-    /// The description to draw **in the app's own window** (the Cmd+K cheat sheet, the control
+    /// The description to draw **in the app's own window** (the Cmd+Shift+K cheat sheet, the control
     /// plane's consent alert): the active UI language, picked from the fixed pair below.
     ///
     /// `help` (Chinese) and `helpEN` stay exactly as they are — `describe --json` and the MCP
@@ -97,7 +96,7 @@ enum WMAction: String, CaseIterable {
         ConfigSchema.templateLanguage == .zh ? help : helpEN
     }
 
-    /// The Chinese description shown in the Cmd+K cheat sheet.
+    /// The Chinese description shown in the Cmd+Shift+K cheat sheet.
     var help: String {
         switch self {
         case .newTerminal: "新建终端（scrolling 右插新列 / dwindle 分裂，继承当前目录）"

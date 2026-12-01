@@ -95,7 +95,7 @@ enum MainMenu {
         shellMenu.addItem(wm(.newTerminal, title: L("menu.shell.new-terminal"), key: "\r", delegate: delegate))
         shellMenu.addItem(wm(.fileManager, title: L("menu.shell.file-manager"), key: "b", modifiers: [.command, .shift], delegate: delegate))
         shellMenu.addItem(wm(.newBrowser, title: L("menu.shell.new-browser"), key: "b", delegate: delegate))
-        shellMenu.addItem(wm(.clearTerminal, title: L("menu.shell.clear-terminal"), key: "k", modifiers: [.command, .shift], delegate: delegate))
+        shellMenu.addItem(wm(.clearTerminal, title: L("menu.shell.clear-terminal"), key: "k", delegate: delegate))
         shellMenu.addItem(wm(.closePane, title: L("menu.shell.close-pane"), key: "w", delegate: delegate))
         main.setSubmenu(shellMenu, for: shellItem)
 
@@ -192,13 +192,13 @@ extension AppDelegate {
         // When triggered by a key equivalent (currentEvent is a keyDown), [keybinds] is the
         // authority: if the binding was removed or remapped, or the focused pane does not consume
         // this action (clear-screen while focus sits in a browser), do not run it and hand the key
-        // back to the focused terminal. Clicking the item with the mouse always runs it - the
+        // back to the focused responder. Clicking the item with the mouse always runs it - the
         // shortcut shown in the menu is only a hint.
         let event = NSApp.currentEvent
         guard MainWindowController.menuShortcutAllowed(action, event: event, keybindings: controller.keybindings,
                                                        focusedPane: controller.focusedPane) else {
-            if let event, let surface = event.window?.firstResponder as? Ghostty.SurfaceView {
-                surface.keyDown(with: event)
+            if let event, let view = event.window?.firstResponder as? NSView {
+                view.keyDown(with: event)
             }
             return
         }

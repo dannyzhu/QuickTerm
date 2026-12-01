@@ -22,7 +22,7 @@ QuickTerm 把 [Omarchy](https://omarchy.org) 的 Hyprland 平铺桌面装进一�
 - **22 套 Omarchy 主题** 连同全部壁纸，一帧内热切换；也可以选自己的图片当背景。
 - **玻璃质感** —— pane 以 0.92 透明度压在连续壁纸之上，激活 pane 合成到 0.98，非激活的平铺 pane 垫磨砂（文字依然锐利）。一个键全部关掉。
 - **直接复用你的 Ghostty 配置** —— 字体、光标、滚动、shell 集成、终端级键位全部从 `~/.config/ghostty/config` 读入，QuickTerm 只在其上叠加主题配色与 padding。
-- **全部可改键** —— 每个窗口管理动作都是 `config.toml` 里的一个键；`Cmd+K` 随时查实时速查表。
+- **全部可改键** —— 每个窗口管理动作都是 `config.toml` 里的一个键；`Cmd+Shift+K` 随时查实时速查表。
 - **浏览器 pane 带扩展** —— `Cmd+B` 开一个多标签的 WebKit 浏览器 pane；Chrome / Firefox 的 WebExtensions 可以直接从 Chrome Web Store 装，或从本机 Chrome 导入（macOS 15.4+）。
 - **状态恢复** —— 布局、浮动 pane、活动工作区、每个 pane 的工作目录，下次启动原样回来。
 - **可脚本化、给 agent 用的** —— 一个 Unix socket 控制面加一个 `quickterm` 命令行：读状态、用一份 JSON spec 摆好整个工作区、长轮询事件，也可以当 MCP 服务挂上去。读是免确认的，改是可见可撤销的，破坏性的会先问你（见[控制面](#控制面命令行与-ai-agent)）。
@@ -157,7 +157,7 @@ xcodebuild -project QuickTerm.xcodeproj -scheme QuickTerm -configuration Debug t
 
 - **主题选择器**（`Cmd+Ctrl+Shift+Space`）—— 每行名称、浅色主题带 `light` 标记、8 色色板。
 - **背景选择器**（`Cmd+Ctrl+Space`）—— 3 列缩略图网格；`←`/`→` 逐张，`↑`/`↓` 按行。面板打开时再按同一键直接跳下一张。末位「**选择图片…**」打开文件选择器，图片会拷入 `~/.config/quickterm/backgrounds/` 并立即生效；自己的图片在所有主题下都可选。
-- **快捷键速查**（`Cmd+K`）—— 由当前生效的键位表实时生成，永远反映你的改键。
+- **快捷键速查**（`Cmd+Shift+K`）—— 由当前生效的键位表实时生成，永远反映你的改键。
 - **主菜单**（`Cmd+Alt+Space`）—— 新建终端 · 主题 · 背景 · 每屏列数 · 顶栏开关 · Gaps 开关 · 透明度开关 · 快捷键速查 · 设置 · 关于。
 
 ### 配置项速查
@@ -229,7 +229,7 @@ xcodebuild -project QuickTerm.xcodeproj -scheme QuickTerm -configuration Debug t
 | `Cmd+S` | `scratchpad` | Scratchpad 终端 |
 | `Cmd+Shift+B` | `file-manager` | 文件管理器（[yazi](https://github.com/sxyazi/yazi)）在新 pane 里以焦点 pane 的目录启动；在别的目录退出则原位开终端 |
 | `Cmd+B` | `new-browser` | 浏览器 pane（WebKit），打开 `browser-home` |
-| `Cmd+Shift+K` | `clear-terminal` | 仅终端 pane：清屏并清回滚（ghostty 的 `clear_screen`；`Cmd+K` 被速查表占用） |
+| `Cmd+K` | `clear-terminal` | 仅终端 pane：清屏并清回滚（ghostty 的 `clear_screen`） |
 | `Cmd+Shift+L` / `Cmd+R` | `web-focus-address` / `web-reload` | 仅焦点在浏览器 pane 时：地址栏 / 重新加载（其它 pane 放行这些键） |
 | `Cmd+Shift+[` / `Cmd+Shift+]` | `web-back` / `web-forward` | 仅浏览器 pane：后退 / 前进 |
 | `Cmd+=` / `Cmd+-` / `Cmd+0` | `web-zoom-in` / `web-zoom-out` / `web-zoom-reset` | 仅浏览器 pane：页面缩放（终端字号键不受影响） |
@@ -243,14 +243,14 @@ xcodebuild -project QuickTerm.xcodeproj -scheme QuickTerm -configuration Debug t
 | `Cmd+Ctrl+Space` | `next-background` | 背景选择器 / 下一张 |
 | `Cmd+Backspace` | `toggle-opacity` | 透明度开关 |
 | `Cmd+Shift+Backspace` | `toggle-gaps` | Gaps 开关 |
-| `Cmd+K` | `keybind-help` | 速查表 |
+| `Cmd+Shift+K` | `keybind-help` | 速查表 |
 | `Cmd+Alt+Space` | `main-menu` | 主菜单 |
 | `Cmd+,` | `open-settings` | 打开 `config.toml`（存在 ghostty 配置时一并打开） |
 | `Ctrl+Cmd+F` / `Cmd+Esc` | `toggle-fullscreen` / `exit-fullscreen` | 非原生全屏（隐藏 Dock 与菜单栏） |
 
-与 Omarchy 的两处有意偏移：调整大小用 `Cmd+Ctrl+方向`，因为 `Cmd+-`/`Cmd+=` 在所有 macOS 终端里都是字号键；`Cmd+K` 是速查表而不是"清屏"——清屏用 `Cmd+Shift+K`（`clear-terminal`，同样可改键）。
+与 Omarchy 的两处有意偏移：调整大小用 `Cmd+Ctrl+方向`，因为 `Cmd+-`/`Cmd+=` 在所有 macOS 终端里都是字号键；`Cmd+K` 用于清屏（`clear-terminal`）而不是开速查表——速查表改为 `Cmd+Shift+K`（`keybind-help`，同样可改键）。
 
-macOS 菜单栏的 Shell / Pane 菜单只列了少数动作的默认快捷键；标签不随改键变化，但快捷键本身遵守 `[keybinds]`（解绑或改键后的组合不再从菜单触发）。速查表（`Cmd+K`）永远反映当前键位表。
+macOS 菜单栏的 Shell / Pane 菜单只列了少数动作的默认快捷键；标签不随改键变化，但快捷键本身遵守 `[keybinds]`（解绑或改键后的组合不再从菜单触发）。速查表（`Cmd+Shift+K`）永远反映当前键位表。
 
 ## 控制面（命令行与 AI agent）
 
@@ -496,7 +496,7 @@ quickterm mcp --list-tools | jq -r '.tools[].name'
 # encrypt = true             # 用 AES-GCM 加密保存的内容，密钥存在登录钥匙串
 # agent-resume = true        # 退出时还在运行的 AI agent，重启后在那个 pane 里提供恢复
 
-[keybinds]                  # 动作 = "修饰键+键"；"none" 解绑。动作 id 见 Cmd+K
+[keybinds]                  # 动作 = "修饰键+键"；"none" 解绑。动作 id 见 Cmd+Shift+K
 # new-terminal = "cmd+return"
 # toggle-float = "cmd+shift+t"
 # file-manager = "cmd+shift+b"

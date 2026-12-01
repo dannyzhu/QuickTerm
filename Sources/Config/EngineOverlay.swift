@@ -26,6 +26,9 @@ enum EngineOverlay {
         # rendering).
         # See "DisplayLink session quota" in docs/porting-notes.md.
         window-vsync = false
+        # Clear screen is owned by QuickTerm's [keybinds] (clear-terminal = "cmd+k"), so unbinding or
+        # rebinding it there is not shadowed by the engine's built-in super+k = clear_screen.
+        keybind = cmd+k=unbind
         \(extra)
         """
         do {

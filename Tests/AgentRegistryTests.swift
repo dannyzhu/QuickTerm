@@ -806,10 +806,10 @@ final class AgentRegistryTests: XCTestCase {
 
     private func report(_ state: ProgramStatusReport.State, kind: ProgramStatusReport.Kind? = nil,
                         id: String = "", app: String? = "demo", progress: Int? = nil,
-                        message: String? = nil) -> ProgramStatusReport {
+                        title: String? = nil, message: String? = nil) -> ProgramStatusReport {
         ProgramStatusReport(state: state, kind: kind, progress: progress,
                             id: id.split(separator: "/").map(String.init),
-                            app: app, title: nil, message: message)
+                            app: app, title: title, message: message)
     }
 
     private func send(_ report: ProgramStatusReport, _ pane: UUID, group: Int32 = 100) {
@@ -1525,7 +1525,8 @@ final class AgentRegistryTests: XCTestCase {
         registry.settings.enabled = ["antigravity"]
 
         let agyPane = try addPane()
-        send(report(.working, app: "antigravity", message: "Quickterm Theme Switcher Redesign"),
+        send(report(.working, app: "antigravity", title: "Quickterm Theme Switcher Redesign",
+                    message: "Running build"),
              agyPane.id)
         send(report(.done, app: "antigravity", message: nil), agyPane.id)
         let agyDone = try XCTUnwrap(live(agyPane.id, source: "agent:antigravity").first)
@@ -1533,12 +1534,67 @@ final class AgentRegistryTests: XCTestCase {
         XCTAssertEqual(agyDone.body, "Quickterm Theme Switcher Redesign")
 
         let agyPane2 = try addPane()
-        send(report(.working, app: "antigravity", message: "Quickterm Theme Switcher Redesign"),
+        send(report(.working, app: "antigravity", title: "Quickterm Theme Switcher Redesign",
+                    message: "Quickterm Theme Switcher Redesign"),
              agyPane2.id)
         send(report(.done, app: "antigravity", message: "Quickterm Theme Switcher Redesign"),
              agyPane2.id)
         let agyDone2 = try XCTUnwrap(live(agyPane2.id, source: "agent:antigravity").first)
         XCTAssertEqual(agyDone2.body, "Quickterm Theme Switcher Redesign")
+    }
+
+    func testAntigravityConversationFlagPopulatesTitleOnStartupWithoutInput() throws {
+        let agyRule = """
+        id = "antigravity"
+        name = "Antigravity"
+        process = ["agy", "antigravity"]
+
+        [fields]
+        session = "$.session_id"
+
+        [hooks]
+        SessionStart  = "session"
+        PreInvocation = "session"
+        """
+        useProgramStore()
+        registry.reloadRulesForTesting([try AgentRules.parse(agyRule)])
+        registry.settings.enabled = ["antigravity"]
+
+        let resumedSession = "ec278d00-d2fb-49a8-89b0-30e26ef3ae8e"
+        let switchedSession = "88888888-8888-4888-8888-888888888888"
+        var activeLockSession: String? = nil
+        let titles: [String: String] = [
+            resumedSession: "Enable Full Auto Approval",
+            switchedSession: "Second Thread"
+        ]
+        registry.activeSessionLookup = { agent, pids in
+            guard agent == "antigravity", pids == [8888] else { return nil }
+            return activeLockSession
+        }
+        registry.launchSessionLookup = { agent, pids in
+            guard agent == "antigravity", pids == [8888] else { return nil }
+            return resumedSession
+        }
+        registry.sessionTitleLookup = { agent, sid in
+            agent == "antigravity" ? titles[sid] : nil
+        }
+
+        let pane = try addPane()
+        var presence = AgentPresence.empty
+        presence.add(pid: 8888, rules: ["antigravity"])
+        registry.apply(.processes(presence), pane: pane.id)
+        // Initial OSC 7501 idle report before any user input or presence lock file.
+        send(report(.idle, app: "antigravity"), pane.id)
+
+        XCTAssertEqual(registry.status(pane: pane.id)?.sessionID, resumedSession)
+        XCTAssertEqual(registry.status(pane: pane.id)?.sessionTitle, "Enable Full Auto Approval")
+        XCTAssertEqual(pane.view.agentStatus?.sessionTitle, "Enable Full Auto Approval")
+
+        // Once the user starts a turn in a different thread, the live lock FD overrides the launch flag.
+        activeLockSession = switchedSession
+        registry.apply(.processes(presence), pane: pane.id)
+        XCTAssertEqual(registry.status(pane: pane.id)?.sessionID, switchedSession)
+        XCTAssertEqual(registry.status(pane: pane.id)?.sessionTitle, "Second Thread")
     }
 }
 
