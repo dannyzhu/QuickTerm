@@ -108,15 +108,84 @@ struct ProcessScan {
     /// one change in this file that would break the promise in the README.
     private func inspect(_ pid: pid_t, into result: inout Result) {
         guard let path = readName(pid) else { return }
-        let name = (path as NSString).lastPathComponent
-        var owners = rulesByName[name] ?? []
+        let rawName = (path as NSString).lastPathComponent
+        let effectiveName: String
+        if rulesByName[rawName] != nil {
+            effectiveName = rawName
+        } else if let stripped = Self.normalizedUpdaterBasename(rawName),
+                  rulesByName[stripped] != nil {
+            effectiveName = stripped
+        } else {
+            effectiveName = rawName
+        }
+        var owners = rulesByName[effectiveName] ?? []
         for entry in rulesByPath where path.contains(entry.fragment) { owners.formUnion(entry.rules) }
         guard !owners.isEmpty else { return }
         // The buffer lives exactly as long as this statement: it is the only place in QuickTerm
         // that has ever held another program's environment, and it is gone before the next pid.
         guard let pane = readArguments(pid).flatMap(Self.paneMarker(in:)) else { return }
-        result.matches.append(Match(pid: pid, name: name, pane: pane))
+        result.matches.append(Match(pid: pid, name: effectiveName, pane: pane))
         result.byPane[pane, default: .empty].add(pid: pid, rules: owners)
+    }
+
+    /// Strips backup suffixes added when a CLI auto-updater atomically renames its running binary on
+    /// disk (for example `agy.1796200669563357000.old`, `.agy.old`, `agy.old.12345`, `claude.bak`,
+    /// or `codex~`), allowing `proc_pidpath` to keep matching the live process across self-updates.
+    static func normalizedUpdaterBasename(_ raw: String) -> String? {
+        guard !raw.isEmpty else { return nil }
+        let isASCIIDigits: (Substring) -> Bool = { sub in
+            !sub.isEmpty && sub.allSatisfy { $0 >= "0" && $0 <= "9" }
+        }
+        var s = Substring(raw)
+        var matchedSuffix = false
+
+        if s.hasSuffix("~") {
+            s = s.dropLast()
+            matchedSuffix = true
+        } else {
+            // Optional trailing `.<digits>` after `.old` / `.bak` (e.g. `agy.old.12345`).
+            if let dot = s.lastIndex(of: "."), dot > s.startIndex {
+                let tail = s[s.index(after: dot)...]
+                if isASCIIDigits(tail) {
+                    let prefix = s[..<dot]
+                    if prefix.hasSuffix(".old") || prefix.hasSuffix(".bak") {
+                        s = prefix
+                    }
+                }
+            }
+            if s.hasSuffix(".old") {
+                s = s.dropLast(4)
+                matchedSuffix = true
+            } else if s.hasSuffix(".bak") {
+                s = s.dropLast(4)
+                matchedSuffix = true
+            }
+            // Optional `.<digits>` before `.old` / `.bak` (e.g. `agy.1796200669563357000.old`).
+            if matchedSuffix, let dot = s.lastIndex(of: "."), dot > s.startIndex {
+                let tail = s[s.index(after: dot)...]
+                if isASCIIDigits(tail) {
+                    s = s[..<dot]
+                }
+            }
+        }
+
+        guard matchedSuffix else { return nil }
+        if s.hasPrefix(".") { s = s.dropFirst() }
+        guard !s.isEmpty else { return nil }
+        let result = String(s)
+        return result == raw ? nil : result
+    }
+
+    /// Matches a process executable path (or fallback BSD process name) against a rule's allowed
+    /// basenames and `process-path` fragments, tolerating self-updater backup suffixes.
+    static func matchesProcess(path: String, allowedNames: Set<String>,
+                               pathFragments: [String]) -> Bool {
+        let rawName = (path as NSString).lastPathComponent
+        if allowedNames.contains(rawName) { return true }
+        if let stripped = normalizedUpdaterBasename(rawName), allowedNames.contains(stripped) {
+            return true
+        }
+        return pathFragments.contains(where: { path.contains($0) })
     }
 
     // MARK: The marker
@@ -230,14 +299,38 @@ struct ProcessScan {
     }
 
     /// The resolved executable path, symlinks followed. The cheap reading that keeps
-    /// `argumentBuffer` away from everything that is not an agent.
+    /// `argumentBuffer` away from everything that is not an agent. Falls back to `proc_bsdinfo`
+    /// (`pbi_name` / `pbi_comm`) when an auto-updater has unlinked the binary and the vnode left
+    /// the kernel name cache (`proc_pidpath` returns ENOENT).
     static func executablePath(of pid: pid_t) -> String? {
         // `PROC_PIDPATHINFO_MAXSIZE` is a macro (`4 * MAXPATHLEN`) that Swift does not import.
         var buffer = [CChar](repeating: 0, count: 4 * Int(PATH_MAX))
         let read = proc_pidpath(pid, &buffer, UInt32(buffer.count))
-        guard read > 0 else { return nil }
-        let path = String(cString: buffer)
-        return path.isEmpty ? nil : path
+        if read > 0 {
+            let path = String(cString: buffer)
+            if !path.isEmpty { return path }
+        }
+        return bsdProcessName(of: pid)
+    }
+
+    /// Reads the exec-time process name (`pbi_name`, falling back to `pbi_comm`) via
+    /// `PROC_PIDTBSDINFO`, without touching the process's arguments or environment.
+    static func bsdProcessName(of pid: pid_t) -> String? {
+        var info = proc_bsdinfo()
+        let expected = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, expected) == expected else { return nil }
+        let fullName = withUnsafePointer(to: &info.pbi_name) {
+            $0.withMemoryRebound(to: CChar.self, capacity: Int(2 * MAXCOMLEN)) {
+                String(cString: $0)
+            }
+        }
+        if !fullName.isEmpty { return fullName }
+        let comm = withUnsafePointer(to: &info.pbi_comm) {
+            $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN)) {
+                String(cString: $0)
+            }
+        }
+        return comm.isEmpty ? nil : comm
     }
 
     /// `sysctl KERN_PROCARGS2` — what `ps -E` reads. nil for a platform binary (macOS hides its

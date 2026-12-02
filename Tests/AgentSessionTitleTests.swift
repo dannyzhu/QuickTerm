@@ -361,5 +361,90 @@ final class AgentSessionTitleTests: XCTestCase {
                 agent: "antigravity",
                 processNames: ["agy", "antigravity"])
         )
+
+        // Claude Code launch resume flags.
+        XCTAssertEqual(
+            AgentSessionTitle.parseLaunchSessionID(
+                arguments: ["claude", "--resume", id], agent: "claude-code"),
+            id
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.parseLaunchSessionID(
+                arguments: ["claude", "-r", id], agent: "claude-code"),
+            id
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.parseLaunchSessionID(
+                arguments: ["claude", "--session-id=\(id)"], agent: "claude-code"),
+            id
+        )
+    }
+
+    func testClaudeCodeSessionMetadataLookupAndDerivedNameFiltering() throws {
+        let sessionsDir = tempHome.appendingPathComponent(".claude/sessions", isDirectory: true)
+        try FileManager.default.createDirectory(at: sessionsDir, withIntermediateDirectories: true)
+
+        let renamedID = "df597f79-493a-49a9-a497-0e20653406a1"
+        let derivedID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        let autoID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+
+        // Stale older entry vs newer entry for the same session ID, plus an unrelated .key file.
+        try """
+        {"pid":99991,"sessionId":"\(renamedID)","name":"Old Name","nameSource":"user","updatedAt":1000}
+        """.write(to: sessionsDir.appendingPathComponent("99991.json"), atomically: true, encoding: .utf8)
+        try """
+        {"pid":10898,"sessionId":"\(renamedID)","name":"2026-12-01 Performance Tuning","nameSource":"user","updatedAt":2000}
+        """.write(to: sessionsDir.appendingPathComponent("10898.json"), atomically: true, encoding: .utf8)
+        try """
+        {"peerToken":"ignored"}
+        """.write(to: sessionsDir.appendingPathComponent("10898.deadbeef.key"), atomically: true, encoding: .utf8)
+
+        // Derived placeholder name must be filtered out; auto-generated name is kept.
+        try """
+        {"pid":10899,"sessionId":"\(derivedID)","name":"quickterm-a3","nameSource":"derived","updatedAt":3000}
+        """.write(to: sessionsDir.appendingPathComponent("10899.json"), atomically: true, encoding: .utf8)
+        try """
+        {"pid":10900,"sessionId":"\(autoID)","name":"Octane CPU Optimization","nameSource":"auto","updatedAt":4000}
+        """.write(to: sessionsDir.appendingPathComponent("10900.json"), atomically: true, encoding: .utf8)
+
+        XCTAssertEqual(
+            AgentSessionTitle.lookupActiveSessionID(agent: "claude-code", pids: [10898],
+                                                    homeDirectory: tempHome),
+            renamedID
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.lookupLocalTitle(agent: "claude-code", sessionID: renamedID,
+                                               homeDirectory: tempHome),
+            "2026-12-01 Performance Tuning"
+        )
+        XCTAssertNil(
+            AgentSessionTitle.lookupLocalTitle(agent: "claude-code", sessionID: derivedID,
+                                               homeDirectory: tempHome)
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.lookupLocalTitle(agent: "claude-code", sessionID: autoID,
+                                               homeDirectory: tempHome),
+            "Octane CPU Optimization"
+        )
+
+        // Persistent sessionTitle takes precedence over Claude Code's per-turn OSC 0/2 title.
+        let status = AgentStatus(
+            agent: "claude-code",
+            name: "Claude Code",
+            state: .idle,
+            message: "Claude is waiting for your input",
+            since: Date(timeIntervalSince1970: 1_700_000_000),
+            evidence: .notification,
+            sessionID: renamedID,
+            sessionTitle: "2026-12-01 Performance Tuning"
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.resolve(
+                terminalTitle: "\u{2733} Rerun Unit suite with JUnit log on changes",
+                status: status,
+                processNames: ["claude"]
+            ),
+            "2026-12-01 Performance Tuning"
+        )
     }
 }

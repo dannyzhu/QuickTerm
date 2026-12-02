@@ -201,14 +201,24 @@ enum AgentSessionTitle {
         return lookupActiveSessionID(agent: agent, pids: pids, homeDirectory: home)
     }
 
-    /// Inspects open vnode descriptors of `pids` to find an active Antigravity conversation lock
-    /// (`~/.gemini/antigravity-cli/presence/<conversationId>.lock`) or open conversation database
-    /// (`~/.gemini/antigravity-cli/conversations/<conversationId>.db`). Allows discovering the live
-    /// session ID even before any hook fires (e.g. fresh `agy` + `/rename` before the first turn,
-    /// or sessions started before hooks were installed).
+    /// Discovers the live session ID of a running agent process before or without hooks:
+    /// - Antigravity: inspects open vnode descriptors for `presence/<id>.lock` or `conversations/<id>.db`.
+    /// - Claude Code: reads `~/.claude/sessions/<pid>.json`.
     static func lookupActiveSessionID(agent: String, pids: [pid_t],
                                       homeDirectory: URL) -> String? {
-        guard agent == "antigravity", !pids.isEmpty else { return nil }
+        guard !pids.isEmpty else { return nil }
+        switch agent {
+        case "antigravity":
+            return lookupAntigravityActiveSessionID(pids: pids, homeDirectory: homeDirectory)
+        case "claude-code":
+            return lookupClaudeActiveSessionID(pids: pids, homeDirectory: homeDirectory)
+        default:
+            return nil
+        }
+    }
+
+    private static func lookupAntigravityActiveSessionID(pids: [pid_t],
+                                                         homeDirectory: URL) -> String? {
         let baseURL = homeDirectory.appendingPathComponent(".gemini/antigravity-cli",
                                                            isDirectory: true)
         let presencePrefixes = directoryPrefixes(for: baseURL.appendingPathComponent("presence", isDirectory: true))
@@ -254,6 +264,79 @@ enum AgentSessionTitle {
         return nil
     }
 
+    private struct ClaudeSessionMetadata: Decodable {
+        let pid: Int32?
+        let sessionId: String?
+        let name: String?
+        let nameSource: String?
+        let startedAt: Double?
+        let updatedAt: Double?
+    }
+
+    private static func readClaudeSessionFile(at url: URL) -> ClaudeSessionMetadata? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              (attrs[.type] as? FileAttributeType) == .typeRegular,
+              let size = attrs[.size] as? NSNumber,
+              size.intValue > 0, size.intValue <= maxAnnotationFileBytes,
+              let data = try? Data(contentsOf: url) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(ClaudeSessionMetadata.self, from: data)
+    }
+
+    private static func lookupClaudeActiveSessionID(pids: [pid_t],
+                                                    homeDirectory: URL) -> String? {
+        let sessionsDir = homeDirectory.appendingPathComponent(".claude/sessions", isDirectory: true)
+        for pid in pids where pid > 0 {
+            let url = sessionsDir.appendingPathComponent("\(pid).json", isDirectory: false)
+            guard let meta = readClaudeSessionFile(at: url),
+                  meta.pid == nil || meta.pid == pid,
+                  let sid = meta.sessionId,
+                  AgentResume.isValidSessionID(sid) else {
+                continue
+            }
+            return sid
+        }
+        return nil
+    }
+
+    private static func isProcessAlive(_ pid: Int32?) -> Bool {
+        guard let pid, pid > 0 else { return false }
+        if Darwin.kill(pid, 0) == 0 { return true }
+        return errno == EPERM
+    }
+
+    private static func readClaudeSessionTitle(homeDirectory: URL, sessionID: String) -> String? {
+        let sessionsDir = homeDirectory.appendingPathComponent(".claude/sessions", isDirectory: true)
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: sessionsDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+
+        var best: (alive: Int, timestamp: Double, title: String)?
+        for url in entries where url.pathExtension == "json" {
+            guard let meta = readClaudeSessionFile(at: url),
+                  meta.sessionId == sessionID,
+                  meta.nameSource != "derived",
+                  let rawName = meta.name else {
+                continue
+            }
+            let cleaned = ProgramStatusReport.displayText(rawName)
+            guard !cleaned.isEmpty else { continue }
+            let alive = isProcessAlive(meta.pid) ? 1 : 0
+            let ts = meta.updatedAt ?? meta.startedAt ?? 0
+            if let current = best {
+                if alive > current.alive || (alive == current.alive && ts > current.timestamp) {
+                    best = (alive, ts, cleaned)
+                }
+            } else {
+                best = (alive, ts, cleaned)
+            }
+        }
+        return best?.title
+    }
+
     private static func directoryPrefixes(for url: URL) -> [String] {
         let standardDir = url.standardizedFileURL.path
         let resolvedDir: String = {
@@ -281,10 +364,9 @@ enum AgentSessionTitle {
     }
 
     /// Reads the live process `argv` of `pids` to recover a session ID passed at launch (e.g.
-    /// `agy --conversation=<uuid>`), which Antigravity loads in idle/inactive mode without opening
-    /// a `presence/<uuid>.lock` file until the first turn.
+    /// `agy --conversation=<uuid>` or `claude --resume <uuid>`).
     static func lookupLaunchSessionID(agent: String, pids: [pid_t]) -> String? {
-        guard agent == "antigravity", !pids.isEmpty else { return nil }
+        guard (agent == "antigravity" || agent == "claude-code"), !pids.isEmpty else { return nil }
         for pid in pids where pid > 0 {
             if let args = ProcessScan.arguments(of: pid),
                let sessionID = parseLaunchSessionID(arguments: args, agent: agent) {
@@ -294,11 +376,13 @@ enum AgentSessionTitle {
         return nil
     }
 
-    /// Extracts an Antigravity session ID from a shell command title (e.g. zsh `preexec` OSC 2
-    /// `"agy --conversation=<uuid>"`) as an immediate startup fallback before process scan completes.
+    /// Extracts a session ID from a shell command title (e.g. zsh `preexec` OSC 2
+    /// `"agy --conversation=<uuid>"` or `"claude --resume <uuid>"`) as an immediate startup
+    /// fallback before process scan completes.
     static func parseLaunchSessionID(terminalCommand: String?, agent: String,
                                      processNames: [String]) -> String? {
-        guard agent == "antigravity", let terminalCommand else { return nil }
+        guard (agent == "antigravity" || agent == "claude-code"),
+              let terminalCommand else { return nil }
         let cleaned = ProgramStatusReport.displayText(terminalCommand)
         guard !cleaned.isEmpty,
               isAgentCommandInvocation(cleaned, processNames: processNames) else {
@@ -308,11 +392,22 @@ enum AgentSessionTitle {
         return parseLaunchSessionID(arguments: tokens, agent: agent)
     }
 
-    /// Extracts a session ID passed via Antigravity CLI flags (`--conversation`, `--resume`, `-r`).
+    /// Extracts a session ID passed via CLI resume flags (`--conversation`, `--resume`, `-r`,
+    /// `--session-id`).
     static func parseLaunchSessionID(arguments: [String], agent: String) -> String? {
-        guard agent == "antigravity", !arguments.isEmpty else { return nil }
-        let valueFlags: Set<String> = ["--conversation", "-conversation", "--resume", "-resume", "-r"]
-        let eqPrefixes = ["--conversation=", "-conversation=", "--resume=", "-resume=", "-r="]
+        guard !arguments.isEmpty else { return nil }
+        let valueFlags: Set<String>
+        let eqPrefixes: [String]
+        switch agent {
+        case "antigravity":
+            valueFlags = ["--conversation", "-conversation", "--resume", "-resume", "-r"]
+            eqPrefixes = ["--conversation=", "-conversation=", "--resume=", "-resume=", "-r="]
+        case "claude-code":
+            valueFlags = ["--resume", "-resume", "-r", "--session-id", "-session-id"]
+            eqPrefixes = ["--resume=", "-resume=", "-r=", "--session-id=", "-session-id="]
+        default:
+            return nil
+        }
 
         var idx = 0
         while idx < arguments.count {
@@ -348,17 +443,24 @@ enum AgentSessionTitle {
     }
 
     /// Reads an agent's local title metadata without reading any conversation transcripts.
-    /// Currently supports Antigravity (`annotations/<id>.pbtxt` first for `/rename` titles, then
-    /// `conversation_summaries.db` for auto-generated / reconciled titles).
+    /// - Antigravity: `annotations/<id>.pbtxt` first for `/rename` titles, then
+    ///   `conversation_summaries.db` for auto-generated / reconciled titles.
+    /// - Claude Code: `~/.claude/sessions/<pid>.json` (`name`, skipping `"derived"` placeholders).
     static func lookupLocalTitle(agent: String, sessionID: String,
                                  homeDirectory: URL) -> String? {
-        guard agent == "antigravity", AgentResume.isValidSessionID(sessionID) else { return nil }
-        let baseDir = homeDirectory.appendingPathComponent(".gemini/antigravity-cli", isDirectory: true)
-
-        if let renamed = readAntigravityAnnotationTitle(baseDir: baseDir, sessionID: sessionID) {
-            return renamed
+        guard AgentResume.isValidSessionID(sessionID) else { return nil }
+        switch agent {
+        case "antigravity":
+            let baseDir = homeDirectory.appendingPathComponent(".gemini/antigravity-cli", isDirectory: true)
+            if let renamed = readAntigravityAnnotationTitle(baseDir: baseDir, sessionID: sessionID) {
+                return renamed
+            }
+            return readAntigravitySummaryTitle(baseDir: baseDir, sessionID: sessionID)
+        case "claude-code":
+            return readClaudeSessionTitle(homeDirectory: homeDirectory, sessionID: sessionID)
+        default:
+            return nil
         }
-        return readAntigravitySummaryTitle(baseDir: baseDir, sessionID: sessionID)
     }
 
     private static func readAntigravityAnnotationTitle(baseDir: URL, sessionID: String) -> String? {

@@ -534,4 +534,57 @@ final class ProcessScannerTests: XCTestCase {
         XCTAssertEqual(tree.argumentsRead, [1002])
         XCTAssertEqual(result.matches, [ProcessScan.Match(pid: 1002, name: "claude", pane: pane)])
     }
+
+    func testNormalizedUpdaterBasenameStripsInPlaceAutoUpdateSuffixes() {
+        XCTAssertEqual(ProcessScan.normalizedUpdaterBasename("agy.1796200669563357000.old"), "agy")
+        XCTAssertEqual(ProcessScan.normalizedUpdaterBasename(".agy.1796200669563357000.old"), "agy")
+        XCTAssertEqual(ProcessScan.normalizedUpdaterBasename(".agy.old"), "agy")
+        XCTAssertEqual(ProcessScan.normalizedUpdaterBasename("agy.old"), "agy")
+        XCTAssertEqual(ProcessScan.normalizedUpdaterBasename("agy.old.12345"), "agy")
+        XCTAssertEqual(ProcessScan.normalizedUpdaterBasename("claude.bak"), "claude")
+        XCTAssertEqual(ProcessScan.normalizedUpdaterBasename("claude.12345.bak"), "claude")
+        XCTAssertEqual(ProcessScan.normalizedUpdaterBasename("codex~"), "codex")
+
+        XCTAssertNil(ProcessScan.normalizedUpdaterBasename("agy"))
+        XCTAssertNil(ProcessScan.normalizedUpdaterBasename(".zshrc"))
+        XCTAssertNil(ProcessScan.normalizedUpdaterBasename("notes.txt"))
+        XCTAssertNil(ProcessScan.normalizedUpdaterBasename(".old"))
+        XCTAssertNil(ProcessScan.normalizedUpdaterBasename(""))
+    }
+
+    /// An in-place CLI auto-updater renames the running executable to `<name>.<ts>.old`; the next
+    /// scan pass must keep recognizing it as the same agent rather than releasing the pane's status,
+    /// while still never reading the environment of unrelated `.old` processes.
+    func testInPlaceBinaryAutoUpdateDoesNotDropAgentPresence() throws {
+        let pane = try addPane().id
+        let other = try addPane().id
+        let tree = syntheticTree(pane: pane, otherPane: other)
+        tree.names[1002] = "/Users/someone/.local/bin/claude"
+        tree.names[1005] = "/usr/local/bin/node.1796200669563357000.old"
+
+        let scanner = makeScanner()
+        scanner.listChildren = tree.listChildren
+        scanner.readName = tree.readName
+        scanner.readArguments = tree.readArguments
+
+        // Pass 1: scanner sees the agent, then a hook puts it in idle.
+        scanner.scanNow()
+        registry.apply(.hook(agent: "demo",
+                             payload: AgentEventPayload(hookEventName: "SessionStart", sessionID: "s1")),
+                       pane: pane)
+        XCTAssertEqual(registry.status(pane: pane)?.state, .idle)
+        XCTAssertEqual(registry.status(pane: pane)?.seenByScan, true)
+
+        // Pass 2: binary is renamed in place during auto-update.
+        tree.names[1002] = "/Users/someone/.local/bin/claude.1796200669563357000.old"
+        scanner.scanNow()
+
+        let result = try XCTUnwrap(scanner.lastResult)
+        XCTAssertEqual(result.byPane, [pane: ["demo": [1002]]])
+        XCTAssertEqual(result.matches, [ProcessScan.Match(pid: 1002, name: "claude", pane: pane)])
+        XCTAssertEqual(registry.status(pane: pane)?.state, .idle,
+                       "in-place auto-update rename must not release the live agent status")
+        XCTAssertFalse(tree.argumentsRead.contains(1005),
+                       "unrelated .old binaries must never have their environment read")
+    }
 }

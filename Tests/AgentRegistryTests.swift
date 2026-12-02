@@ -1596,5 +1596,100 @@ final class AgentRegistryTests: XCTestCase {
         XCTAssertEqual(registry.status(pane: pane.id)?.sessionID, switchedSession)
         XCTAssertEqual(registry.status(pane: pane.id)?.sessionTitle, "Second Thread")
     }
+
+    func testClaudeCodeLocalSessionMetadataPopulatesSessionTitleWithoutHooks() throws {
+        let claudeRule = """
+        id = "claude-code"
+        name = "Claude Code"
+        process = ["claude"]
+        process-path = ["/.local/share/claude/versions/"]
+
+        [fields]
+        session = "$.session_id"
+        message = "$.message"
+
+        [hooks]
+        SessionStart = "idle"
+        Stop         = "done"
+
+        [notifications]
+        "Claude is waiting for your input" = "idle"
+        """
+        registry.reloadRulesForTesting([try AgentRules.parse(claudeRule)])
+        registry.settings.enabled = ["claude-code"]
+
+        let sessionID = "df597f79-493a-49a9-a497-0e20653406a1"
+        var currentTitle = "2026-12-01 Performance Tuning"
+        registry.activeSessionLookup = { agent, pids in
+            guard agent == "claude-code", pids == [10898] else { return nil }
+            return sessionID
+        }
+        registry.sessionTitleLookup = { agent, sid in
+            agent == "claude-code" && sid == sessionID ? currentTitle : nil
+        }
+
+        let pane = try addPane()
+        var presence = AgentPresence.empty
+        presence.add(pid: 10898, rules: ["claude-code"])
+        registry.apply(.processes(presence), pane: pane.id)
+        registry.apply(.notification(title: "Claude is waiting for your input",
+                                     body: "Claude is waiting for your input"),
+                       pane: pane.id)
+
+        XCTAssertEqual(registry.status(pane: pane.id)?.sessionID, sessionID)
+        XCTAssertEqual(registry.status(pane: pane.id)?.sessionTitle, "2026-12-01 Performance Tuning")
+        XCTAssertEqual(pane.view.agentStatus?.sessionTitle, "2026-12-01 Performance Tuning")
+
+        // A live `/rename` updates the stored session title on refresh.
+        currentTitle = "2026-12-02 Octane Tuning"
+        let refreshed = registry.statusRefreshingSessionTitle(pane: pane.id)
+        XCTAssertEqual(refreshed?.sessionTitle, "2026-12-02 Octane Tuning")
+        XCTAssertEqual(pane.view.agentStatus?.sessionTitle, "2026-12-02 Octane Tuning")
+    }
+
+    func testProcessDiscoveryReconcilesExistingProgramStatusRecords() throws {
+        let agyRule = """
+        id = "antigravity"
+        name = "Antigravity"
+        process = ["agy", "antigravity"]
+
+        [fields]
+        session = "$.session_id"
+
+        [hooks]
+        SessionStart  = "session"
+        PreInvocation = "session"
+        """
+        useProgramStore()
+        registry.reloadRulesForTesting([try AgentRules.parse(agyRule)])
+        registry.settings.enabled = ["antigravity"]
+
+        let sessionID = "69226663-bb5c-4774-8c42-9f33b94a4eca"
+        registry.activeSessionLookup = { agent, pids in
+            guard agent == "antigravity", pids == [58326] else { return nil }
+            return sessionID
+        }
+        registry.sessionTitleLookup = { agent, sid in
+            agent == "antigravity" && sid == sessionID ? "Quickterm Theme Switcher Redesign" : nil
+        }
+
+        let pane = try addPane()
+        // Record exists in ProgramStatusStore while registry has no status yet (e.g. after a drop).
+        programs.onChange = nil
+        programs.receive(report(.idle, app: "antigravity"), pane: pane.id, foregroundGroup: 58326)
+        registry.listenToProgramStatus()
+        XCTAssertNil(registry.status(pane: pane.id))
+
+        var presence = AgentPresence.empty
+        presence.add(pid: 58326, rules: ["antigravity"])
+        let outcome = registry.apply(.processes(presence), pane: pane.id)
+
+        XCTAssertEqual(outcome.status?.agent, "antigravity")
+        XCTAssertEqual(outcome.status?.state, .idle)
+        XCTAssertEqual(outcome.status?.evidence, .programStatus)
+        XCTAssertEqual(outcome.status?.sessionTitle, "Quickterm Theme Switcher Redesign")
+        XCTAssertEqual(pane.view.agentStatus?.state, .idle)
+        XCTAssertEqual(pane.view.agentStatus?.sessionTitle, "Quickterm Theme Switcher Redesign")
+    }
 }
 

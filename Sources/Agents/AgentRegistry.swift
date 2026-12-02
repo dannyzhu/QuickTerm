@@ -259,11 +259,16 @@ final class AgentRegistry: NoticeSink {
         return updated
     }
 
-    /// Responds to a Return key press in a terminal pane: refreshes an active Antigravity pane's
-    /// local session title (e.g. after `/rename`), or triggers a quick process scan when no agent
-    /// is tracked yet so launching `agy --conversation=...` is picked up right away.
+    private static func supportsLocalSessionRefresh(_ agent: String) -> Bool {
+        agent == "antigravity" || agent == "claude-code"
+    }
+
+    /// Responds to a Return key press in a terminal pane: refreshes an active pane's local session
+    /// title (e.g. after `/rename` in Antigravity or Claude Code), or triggers a quick process scan
+    /// when no agent is tracked yet so launching `agy --conversation=...` or `claude --resume ...`
+    /// is picked up right away.
     func noteReturnPressed(pane: UUID) {
-        if let status = statuses[pane], status.agent == "antigravity" {
+        if let status = statuses[pane], Self.supportsLocalSessionRefresh(status.agent) {
             scheduleSessionTitleRefresh(pane: pane)
         } else if statuses[pane] == nil, !AppDelegate.isRunningTests {
             launchScanTimers.removeValue(forKey: pane)?.cancel()
@@ -279,11 +284,10 @@ final class AgentRegistry: NoticeSink {
         }
     }
 
-    /// Schedules debounced local session-id and title lookups for an Antigravity pane so `/rename`
-    /// updates `PaneAgentStrip` shortly after pressing Return (including before any hook has fired)
-    /// without background polling.
+    /// Schedules debounced local session-id and title lookups so `/rename` updates `PaneAgentStrip`
+    /// shortly after pressing Return (including before any hook has fired) without background polling.
     func scheduleSessionTitleRefresh(pane: UUID, delays: [TimeInterval] = [0.25, 0.9]) {
-        guard let status = statuses[pane], status.agent == "antigravity" else { return }
+        guard let status = statuses[pane], Self.supportsLocalSessionRefresh(status.agent) else { return }
         titleRefreshTimers.removeValue(forKey: pane)?.forEach { $0.cancel() }
         var scheduled: [DispatchWorkItem] = []
         for delay in delays {
@@ -310,8 +314,10 @@ final class AgentRegistry: NoticeSink {
 
     private func candidatePIDs(for agent: String, pane: UUID) -> [pid_t] {
         var found = presence[pane]?.pids(for: agent) ?? []
-        if found.isEmpty, let rule = rules[agent], !rule.process.isEmpty {
+        if found.isEmpty, let rule = rules[agent],
+           (!rule.process.isEmpty || !rule.processPath.isEmpty) {
             let allowed = Set(rule.process)
+            let pathFragments = rule.processPath
             var roots: [pid_t] = []
             if let paneView = locator.locate(pane)?.pane,
                let fg = terminalProbe(paneView).foregroundGroup, fg > 0 {
@@ -326,7 +332,8 @@ final class AgentRegistry: NoticeSink {
                 var next: [pid_t] = []
                 for pid in frontier where visited.insert(pid).inserted {
                     if let path = ProcessScan.executablePath(of: pid),
-                       allowed.contains((path as NSString).lastPathComponent) {
+                       ProcessScan.matchesProcess(path: path, allowedNames: allowed,
+                                                  pathFragments: pathFragments) {
                         found.insert(pid)
                     }
                     if depth < 2 {
@@ -526,7 +533,7 @@ final class AgentRegistry: NoticeSink {
             let before = current
             writeStatus(reduction.status, pane: pane)
             if before == nil, let created = reduction.status,
-               created.agent == "antigravity", created.sessionTitle == nil {
+               Self.supportsLocalSessionRefresh(created.agent), created.sessionTitle == nil {
                 scheduleSessionTitleRefresh(pane: pane, delays: [0.3, 0.9, 2.0])
             }
             emit(reduction.status, pane: pane, released: reduction.kind == .released, before: before)
@@ -535,6 +542,21 @@ final class AgentRegistry: NoticeSink {
             maybeOfferHookInstall(rules, pane: pane, reduction: reduction)
             // Any real signal about this pane makes a pending re-arm moot: the world has moved on.
             rearmTimers.removeValue(forKey: pane)?.cancel()
+            // If presence just created a bare `.process` placeholder for an agent that already
+            // holds live OSC 7501 records in this pane, reconcile immediately so the pane adopts
+            // the live state instead of staying `.unknown`.
+            if before == nil, let created = reduction.status, created.evidence == .process {
+                let active = Dictionary(activeRules.map { ($0.id, $0) },
+                                        uniquingKeysWith: { first, _ in first })
+                let existingRecords = programStatus.records(pane: pane).filter {
+                    ProgramStatusMapper.owner(of: $0.report, rules: active) == created.agent
+                }
+                if !existingRecords.isEmpty,
+                   applyProgramStatus(existingRecords, rules: rules, pane: pane) {
+                    outcome.status = statuses[pane]
+                    locator.locate(pane)?.pane.setAgentStatus(statuses[pane])
+                }
+            }
             return (outcome, reduction.kind, false)
         }
     }
@@ -1064,7 +1086,7 @@ final class AgentRegistry: NoticeSink {
             // A progress step, a new message, or the same state from a better source: the strip
             // redraws (through the band throttle), nobody else hears about it.
             writeStatus(reduction.status, pane: pane, publish: false)
-            if let after = reduction.status, after.agent == "antigravity",
+            if let after = reduction.status, Self.supportsLocalSessionRefresh(after.agent),
                after.sessionTitle == nil, (current == nil || current?.state != after.state) {
                 scheduleSessionTitleRefresh(pane: pane, delays: [0.35, 1.0, 2.2])
             }
@@ -1075,7 +1097,7 @@ final class AgentRegistry: NoticeSink {
                 tombstones[pane]?[status.agent] = nil
             }
             writeStatus(reduction.status, pane: pane, publish: false)
-            if let after = reduction.status, after.agent == "antigravity",
+            if let after = reduction.status, Self.supportsLocalSessionRefresh(after.agent),
                after.sessionTitle == nil, (current == nil || current?.state != after.state) {
                 scheduleSessionTitleRefresh(pane: pane, delays: [0.35, 1.0, 2.2])
             }
