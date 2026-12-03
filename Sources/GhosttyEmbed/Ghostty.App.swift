@@ -564,7 +564,7 @@ extension Ghostty {
             guard let content = content, len > 0 else { return }
 
             // Convert the C array to Swift array
-            let contentArray = (0..<len).compactMap { i in
+            var contentArray = (0..<len).compactMap { i in
                 Ghostty.ClipboardContent.from(content: content[i])
             }
             guard !contentArray.isEmpty else { return }
@@ -573,6 +573,18 @@ extension Ghostty {
             // to guarantee this for now since our confirmation dialog only shows one.
             assert(contentArray.filter({ $0.mime == "text/plain" }).count <= 1,
                    "clipboard contents should have at most one text/plain entry")
+
+            // QuickTerm: unwrap userspace soft-wraps from AI agent TUI panes.
+            if let plainIdx = contentArray.firstIndex(where: { $0.mime == "text/plain" }) {
+                let original = contentArray[plainIdx].data
+                let unwrapped = surface.unwrapClipboardPlainText(original)
+                if unwrapped != original {
+                    contentArray[plainIdx] = Ghostty.ClipboardContent(mime: "text/plain", data: unwrapped)
+                    // Drop text/html when plain text was unwrapped so rich-text paste targets
+                    // do not paste the pre-wrapped <div style="white-space: pre"> HTML lines.
+                    contentArray.removeAll { $0.mime == "text/html" }
+                }
+            }
 
             if !confirm {
                 // Declare all types

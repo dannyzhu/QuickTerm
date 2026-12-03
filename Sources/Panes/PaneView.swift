@@ -149,6 +149,7 @@ class PaneView: NSView, ObservableObject, Identifiable, PaneCodable {
     /// `objectWillChange` first, exactly like `focusDidChange`: the flag is not `@Published`, so
     /// the notification is sent by hand and before the value moves.
     func setAgentStatus(_ status: AgentStatus?) {
+        if status != nil { hadAgentActivity = true }
         guard agentStatus != status else { return }
         objectWillChange.send()
         agentStatus = status
@@ -162,10 +163,19 @@ class PaneView: NSView, ObservableObject, Identifiable, PaneCodable {
     /// band redraws.
     private(set) var programRecords: [ProgramStatusStore.Record] = []
 
+    /// Whether an AI agent or OSC 7501 TUI has run in this pane since creation (or last terminal
+    /// reset), so copying wrapped TUI output right after the agent exits still unwraps cleanly.
+    private(set) var hadAgentActivity: Bool = false
+
     func setProgramRecords(_ records: [ProgramStatusStore.Record]) {
+        if !records.isEmpty { hadAgentActivity = true }
         guard programRecords != records else { return }
         objectWillChange.send()
         programRecords = records
+    }
+
+    func resetAgentActivityHistory() {
+        hadAgentActivity = (agentStatus != nil || !programRecords.isEmpty)
     }
 
     /// The window's first responder is this pane or one of its descendants.

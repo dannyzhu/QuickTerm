@@ -330,6 +330,14 @@ extension Ghostty {
         // should suppress the matching mouse-up from being reported.
         private var suppressNextLeftMouseUp: Bool = false
 
+        // QuickTerm: pre-captured viewport snapshot for TUI soft-wrap unwrapping.
+        // Ghostty holds `renderer_state.mutex` (non-recursive) while invoking `writeClipboard`
+        // during native copy/selection callbacks, so `writeClipboard` reads only this Swift
+        // snapshot when `isInsideEngineCopyInput` is true and never re-enters locking C APIs.
+        private(set) var selectionUnwrapSnapshot: SelectionUnwrapper.Snapshot?
+        private(set) var isInsideEngineCopyInput: Bool = false
+        private var currentDragIsRectangular: Bool = false
+
         // A small delay that is introduced before a title change to avoid flickers
         private var titleChangeTimer: Timer?
 
@@ -1123,6 +1131,7 @@ extension Ghostty {
 
         override func mouseDown(with event: NSEvent) {
             guard let surface = self.surface else { return }
+            currentDragIsRectangular = event.modifierFlags.contains(.option)
             let mods = Ghostty.ghosttyMods(event.modifierFlags)
             ghostty_surface_mouse_button(surface, GHOSTTY_MOUSE_PRESS, GHOSTTY_MOUSE_LEFT, mods)
             leftPressCountForTesting += 1
@@ -1141,7 +1150,10 @@ extension Ghostty {
 
             // If we have an active surface, report the event
             guard let surface = self.surface else { return }
+            refreshSelectionUnwrapSnapshot(rectangular: currentDragIsRectangular)
             let mods = Ghostty.ghosttyMods(event.modifierFlags)
+            isInsideEngineCopyInput = true
+            defer { isInsideEngineCopyInput = false }
             ghostty_surface_mouse_button(surface, GHOSTTY_MOUSE_RELEASE, GHOSTTY_MOUSE_LEFT, mods)
             leftReleaseCountForTesting += 1
 
@@ -1166,13 +1178,17 @@ extension Ghostty {
         override func rightMouseDown(with event: NSEvent) {
             guard let surface = self.surface else { return super.rightMouseDown(with: event) }
 
+            refreshSelectionUnwrapSnapshot(rectangular: false)
             let mods = Ghostty.ghosttyMods(event.modifierFlags)
-            if ghostty_surface_mouse_button(
+            isInsideEngineCopyInput = true
+            let consumed = ghostty_surface_mouse_button(
                 surface,
                 GHOSTTY_MOUSE_PRESS,
                 GHOSTTY_MOUSE_RIGHT,
                 mods
-            ) {
+            )
+            isInsideEngineCopyInput = false
+            if consumed {
                 // Consumed
                 return
             }
@@ -1292,6 +1308,9 @@ extension Ghostty {
         }
 
         override func mouseDragged(with event: NSEvent) {
+            if event.modifierFlags.contains(.option) {
+                currentDragIsRectangular = true
+            }
             self.mouseMoved(with: event)
         }
 
@@ -1459,6 +1478,16 @@ extension Ghostty {
             // do this and the key event callbacks below doesn't matter since
             // we control the preedit state only through the preedit API.
             syncPreedit(clearIfNeeded: markedTextBefore)
+
+            if shouldUnwrapSelection,
+               !event.modifierFlags.isDisjoint(with: [.command, .control]),
+               ghostty_surface_has_selection(surface) || event.charactersIgnoringModifiers?.lowercased() == "a" {
+                let isSelectAll = event.charactersIgnoringModifiers?.lowercased() == "a"
+                refreshSelectionUnwrapSnapshot(rectangular: isSelectAll ? false : currentDragIsRectangular)
+            }
+
+            isInsideEngineCopyInput = true
+            defer { isInsideEngineCopyInput = false }
 
             if let list = keyTextAccumulator, list.count > 0 {
                 // If we have text, then we've composed a character, send that down.
@@ -1781,10 +1810,13 @@ extension Ghostty {
                 //
                 // Note this never sounds a right mouse up event but that's the
                 // same as normal right-click with capturing disabled from AppKit.
+                refreshSelectionUnwrapSnapshot(rectangular: false)
+                isInsideEngineCopyInput = true
                 surfaceModel.sendMouseButton(.init(
                     action: .press,
                     button: .right,
                     mods: .init(nsFlags: event.modifierFlags)))
+                isInsideEngineCopyInput = false
 
             default:
                 return nil
@@ -1799,7 +1831,7 @@ extension Ghostty {
             // QuickTerm: keep only the handful of items the user asked for — splits and the
             // inspector are already on shortcuts and in the menu bar, so the context menu stays
             // short. AutoFill and Services are appended by AppKit itself and are not added here.
-            let selection = self.accessibilitySelectedText()
+            let selection = self.accessibilitySelectedText().map { unwrapNativeSelection($0) }
             if let text = selection, !text.isEmpty {
                 menu.addItem(withTitle: L("terminal.menu.copy"), action: #selector(copy(_:)), keyEquivalent: "")
                 // QuickTerm: search for the selected text in a new tab of the **most recently used
@@ -1849,8 +1881,9 @@ extension Ghostty {
         /// address bar's "looks like a domain, so just open it" heuristic — the menu item says
         /// Search, so with `github.com/x` selected the user wants search results, not navigation.
         @IBAction func searchSelectionInBrowserPane(_ sender: Any?) {
-            guard let text = self.accessibilitySelectedText(),
-                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            guard let raw = self.accessibilitySelectedText() else { return }
+            let text = unwrapNativeSelection(raw)
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   let url = BrowserPaneView.settings.searchURL(for: text) else { return }
             // If the controller declines (link-opener = system), fall back to the system browser:
             // the same semantics as Cmd+clicking a link.
@@ -1861,6 +1894,9 @@ extension Ghostty {
 
         @IBAction func copy(_ sender: Any?) {
             guard let surface = self.surface else { return }
+            refreshSelectionUnwrapSnapshot(rectangular: currentDragIsRectangular)
+            isInsideEngineCopyInput = true
+            defer { isInsideEngineCopyInput = false }
             let action = "copy_to_clipboard"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
                 AppDelegate.logger.warning("action failed action=\(action)")
@@ -1896,6 +1932,9 @@ extension Ghostty {
 
         @IBAction override func selectAll(_ sender: Any?) {
             guard let surface = self.surface else { return }
+            refreshSelectionUnwrapSnapshot(rectangular: false)
+            isInsideEngineCopyInput = true
+            defer { isInsideEngineCopyInput = false }
             let action = "select_all"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
                 AppDelegate.logger.warning("action failed action=\(action)")
@@ -1996,6 +2035,8 @@ extension Ghostty {
             // QuickTerm: the engine's own Reset sends no OSC 7501 reset (only a program's RIS
             // does), so a user Reset clears this pane's program-status records here.
             ProgramStatusRouter.reset(pane: id)
+            resetAgentActivityHistory()
+            selectionUnwrapSnapshot = nil
         }
 
         @objc func toggleTerminalInspector(_ sender: Any) {
@@ -2441,8 +2482,10 @@ extension Ghostty.SurfaceView: NSServicesMenuRequestor {
         guard ghostty_surface_read_selection(surface, &text) else { return false }
         defer { ghostty_surface_free_text(surface, &text) }
 
+        let raw = String(cString: text.text)
+        let output = unwrapNativeSelection(raw)
         pboard.declareTypes([.string], owner: nil)
-        pboard.setString(String(cString: text.text), forType: .string)
+        pboard.setString(output, forType: .string)
         return true
     }
 
@@ -2779,5 +2822,68 @@ extension Ghostty.SurfaceView {
         if !text.isEmpty { model.sendText(text) }
         // The `text:` binding action writes its (Zig-literal) bytes straight to the pty.
         if runs { _ = model.perform(action: "text:\\r") }
+    }
+}
+
+// MARK: - Selection soft-wrap unwrapping
+
+extension Ghostty.SurfaceView {
+    /// Whether this pane has an active or recently-active AI agent / OSC 7501 TUI whose userspace
+    /// soft-wrapped rows should be unwrapped when copied.
+    var shouldUnwrapSelection: Bool {
+        agentStatus != nil || !programRecords.isEmpty || hadAgentActivity || restoredAgentResume != nil
+    }
+
+    /// Captures the visible viewport text and column count **before** entering Ghostty input/action
+    /// calls that acquire `renderer_state.mutex`.
+    func refreshSelectionUnwrapSnapshot(rectangular: Bool) {
+        guard shouldUnwrapSelection else {
+            selectionUnwrapSnapshot = nil
+            return
+        }
+        let viewport = controlReadText(tag: GHOSTTY_POINT_VIEWPORT)
+        let cols = surfaceSize.map { Int($0.columns) }
+            ?? (surface.map { Int(ghostty_surface_size($0).columns) } ?? 0)
+        selectionUnwrapSnapshot = SelectionUnwrapper.Snapshot(
+            viewportText: viewport,
+            paneCols: cols,
+            isRectangular: rectangular
+        )
+    }
+
+    /// Unwraps `text/plain` copied from this pane inside `Ghostty.App.writeClipboard`.
+    ///
+    /// When `isInsideEngineCopyInput` is true, Ghostty holds `renderer_state.mutex`, so this reads
+    /// only the pre-captured Swift snapshot and never invokes locking `ghostty_surface_*` C APIs.
+    /// Otherwise (OSC 52 writes from `appTick`), it captures a fresh viewport snapshot and only
+    /// unwraps payloads that match visible rows on screen.
+    func unwrapClipboardPlainText(_ raw: String) -> String {
+        guard shouldUnwrapSelection, raw.contains("\n") else { return raw }
+        if isInsideEngineCopyInput {
+            let fallbackCols = surfaceSize.map { Int($0.columns) } ?? 0
+            let snapshot = selectionUnwrapSnapshot ?? SelectionUnwrapper.Snapshot(
+                viewportText: nil,
+                paneCols: fallbackCols,
+                isRectangular: currentDragIsRectangular
+            )
+            return SelectionUnwrapper.unwrap(raw, snapshot: snapshot, isNativeSelection: true)
+        }
+
+        let viewport = controlReadText(tag: GHOSTTY_POINT_VIEWPORT) ?? selectionUnwrapSnapshot?.viewportText
+        let cols = surfaceSize.map { Int($0.columns) }
+            ?? (surface.map { Int(ghostty_surface_size($0).columns) } ?? 0)
+        let snapshot = SelectionUnwrapper.Snapshot(
+            viewportText: viewport,
+            paneCols: cols,
+            isRectangular: false
+        )
+        return SelectionUnwrapper.unwrap(raw, snapshot: snapshot, isNativeSelection: false)
+    }
+
+    /// Unwraps a native selection read outside Ghostty's `renderer_state.mutex` (Services / Search).
+    func unwrapNativeSelection(_ raw: String) -> String {
+        guard shouldUnwrapSelection, raw.contains("\n") else { return raw }
+        refreshSelectionUnwrapSnapshot(rectangular: currentDragIsRectangular)
+        return SelectionUnwrapper.unwrap(raw, snapshot: selectionUnwrapSnapshot, isNativeSelection: true)
     }
 }
