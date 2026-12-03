@@ -69,7 +69,16 @@ enum AgentSessionTitle {
         let cleaned = ProgramStatusReport.displayText(raw)
         guard !cleaned.isEmpty, cleaned != placeholderTitle else { return nil }
 
-        let stripped = stripLeadingDecorativeGlyph(cleaned)
+        let stripped: String
+        switch extractPiOrOMPTitle(cleaned, cwd: cwd) {
+        case .generic:
+            return nil
+        case .title(let extracted):
+            stripped = extracted
+        case .notMatched:
+            stripped = stripLeadingDecorativeGlyph(cleaned)
+        }
+
         guard let candidate = nonGeneric(stripped, agentName: agentName,
                                          processNames: processNames) else {
             return nil
@@ -82,6 +91,81 @@ enum AgentSessionTitle {
         if isAgentCommandInvocation(candidate, processNames: processNames) { return nil }
 
         return candidate
+    }
+
+    private enum PiTitleResult {
+        case notMatched
+        case generic
+        case title(String)
+    }
+
+    /// Normalizes `pi` (`"\u{03C0} - <sessionName> - <cwdBasename>"` / `"\u{03C0} - <cwdBasename>"`)
+    /// and `omp` (`"\u{03C0}: <label>"`, `"\u{03C0} > <label>"`, `"\u{03C0} : <label>"`,
+    /// `"\u{03C0} ! <label>"`, `"\u{03C0} <braille> <label>"`) OSC 0/2 titles.
+    private static func extractPiOrOMPTitle(_ text: String, cwd: String?) -> PiTitleResult {
+        let cwdBasename: String? = {
+            guard let cwd, !cwd.isEmpty else { return nil }
+            let base = (cwd as NSString).lastPathComponent
+            return base.isEmpty ? nil : base
+        }()
+
+        // `pi` format: "\u{03C0} - <cwdBasename>" (unnamed) or
+        // "\u{03C0} - <sessionName> - <cwdBasename>" (named).
+        let piPrefix = "\u{03C0} - "
+        if text.hasPrefix(piPrefix) {
+            var rest = String(text.dropFirst(piPrefix.count)).trimmingCharacters(in: .whitespaces)
+            if let base = cwdBasename {
+                if rest == base { return .generic }
+                let suffix = " - " + base
+                if rest.hasSuffix(suffix) {
+                    rest = String(rest.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+                }
+            }
+            return rest.isEmpty ? .generic : .title(rest)
+        }
+
+        // `omp` format: "\u{03C0}: <label>" or "\u{03C0} [<indicator>] <label>" where <indicator>
+        // is ">", ":", "!", or a braille spinner scalar (0x2800...0x28FF).
+        let scalars = text.unicodeScalars
+        guard let first = scalars.first, first == "\u{03C0}" else { return .notMatched }
+        var idx = scalars.index(after: scalars.startIndex)
+        guard idx < scalars.endIndex else { return .notMatched }
+
+        var rawLabel: String?
+        if scalars[idx] == ":" {
+            idx = scalars.index(after: idx)
+            if idx < scalars.endIndex, scalars[idx].properties.isWhitespace {
+                while idx < scalars.endIndex, scalars[idx].properties.isWhitespace {
+                    idx = scalars.index(after: idx)
+                }
+                rawLabel = String(scalars[idx...])
+            }
+        } else if scalars[idx].properties.isWhitespace {
+            while idx < scalars.endIndex, scalars[idx].properties.isWhitespace {
+                idx = scalars.index(after: idx)
+            }
+            if idx < scalars.endIndex {
+                let indicator = scalars[idx]
+                let isStateIndicator = indicator == ">" || indicator == ":" || indicator == "!"
+                    || (0x2800...0x28FF).contains(indicator.value)
+                if isStateIndicator {
+                    let afterIndicator = scalars.index(after: idx)
+                    if afterIndicator < scalars.endIndex, scalars[afterIndicator].properties.isWhitespace {
+                        var next = afterIndicator
+                        while next < scalars.endIndex, scalars[next].properties.isWhitespace {
+                            next = scalars.index(after: next)
+                        }
+                        idx = next
+                    }
+                }
+                rawLabel = String(scalars[idx...])
+            }
+        }
+
+        guard let label = rawLabel?.trimmingCharacters(in: .whitespaces) else { return .notMatched }
+        if label.isEmpty { return .generic }
+        if let base = cwdBasename, label == base { return .generic }
+        return .title(label)
     }
 
     /// Resolves the best session title for a pane: authoritative `status.sessionTitle` (from
@@ -193,7 +277,7 @@ enum AgentSessionTitle {
         return posixRootPrefixes.contains(where: { text.hasPrefix($0) })
     }
 
-    // MARK: - Local session metadata lookup (Antigravity)
+    // MARK: - Local session metadata lookup
 
     @MainActor
     static func lookupActiveSessionID(agent: String, pids: [pid_t]) -> String? {
@@ -204,6 +288,11 @@ enum AgentSessionTitle {
     /// Discovers the live session ID of a running agent process before or without hooks:
     /// - Antigravity: inspects open vnode descriptors for `presence/<id>.lock` or `conversations/<id>.db`.
     /// - Claude Code: reads `~/.claude/sessions/<pid>.json`.
+    /// - Cursor: inspects open vnode descriptors for `.cursor/chats/<hash>/<id>/store.db{,-wal}`.
+    /// - Grok: reads `~/.grok/active_sessions.json` and falls back to open vnode descriptors under
+    ///   `.grok/sessions/<encodedCwd>/<id>/`.
+    /// - OMP: resolves the controlling TTY via `proc_bsdinfo` and reads
+    ///   `~/.omp/agent/terminal-sessions/<ttyName>`.
     static func lookupActiveSessionID(agent: String, pids: [pid_t],
                                       homeDirectory: URL) -> String? {
         guard !pids.isEmpty else { return nil }
@@ -212,9 +301,54 @@ enum AgentSessionTitle {
             return lookupAntigravityActiveSessionID(pids: pids, homeDirectory: homeDirectory)
         case "claude-code":
             return lookupClaudeActiveSessionID(pids: pids, homeDirectory: homeDirectory)
+        case "cursor":
+            return lookupCursorActiveSessionID(pids: pids, homeDirectory: homeDirectory)
+        case "grok":
+            return lookupGrokActiveSessionID(pids: pids, homeDirectory: homeDirectory)
+        case "omp":
+            return lookupOMPActiveSessionID(pids: pids, homeDirectory: homeDirectory)
         default:
             return nil
         }
+    }
+
+    private static func readRegularFileData(at url: URL) -> Data? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              (attrs[.type] as? FileAttributeType) == .typeRegular,
+              let size = attrs[.size] as? NSNumber,
+              size.intValue > 0, size.intValue <= maxAnnotationFileBytes else {
+            return nil
+        }
+        return try? Data(contentsOf: url)
+    }
+
+    private static func openVnodePaths(pid: pid_t) -> [(fd: Int32, path: String)] {
+        guard pid > 0 else { return [] }
+        let fdStride = MemoryLayout<proc_fdinfo>.stride
+        let vnodeSize = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
+
+        let byteCount = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard byteCount > 0 else { return [] }
+        let capacity = Int(byteCount) / fdStride + 16
+        var fds = Array(repeating: proc_fdinfo(), count: capacity)
+        let actual = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, Int32(capacity * fdStride))
+        guard actual > 0 else { return [] }
+        let count = Int(actual) / fdStride
+
+        var entries: [(fd: Int32, path: String)] = []
+        for i in 0..<count where fds[i].proc_fdtype == PROX_FDTYPE_VNODE {
+            var vinfo = vnode_fdinfowithpath()
+            let read = proc_pidfdinfo(pid, fds[i].proc_fd, PROC_PIDFDVNODEPATHINFO,
+                                      &vinfo, vnodeSize)
+            guard read == vnodeSize else { continue }
+            let path = withUnsafePointer(to: &vinfo.pvip.vip_path) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) {
+                    String(cString: $0)
+                }
+            }
+            entries.append((fd: fds[i].proc_fd, path: path))
+        }
+        return entries
     }
 
     private static func lookupAntigravityActiveSessionID(pids: [pid_t],
@@ -224,34 +358,14 @@ enum AgentSessionTitle {
         let presencePrefixes = directoryPrefixes(for: baseURL.appendingPathComponent("presence", isDirectory: true))
         let conversationPrefixes = directoryPrefixes(for: baseURL.appendingPathComponent("conversations", isDirectory: true))
 
-        let fdStride = MemoryLayout<proc_fdinfo>.stride
-        let vnodeSize = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
-
         for pid in pids where pid > 0 {
-            let byteCount = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
-            guard byteCount > 0 else { continue }
-            let capacity = Int(byteCount) / fdStride + 16
-            var fds = Array(repeating: proc_fdinfo(), count: capacity)
-            let actual = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, Int32(capacity * fdStride))
-            guard actual > 0 else { continue }
-            let count = Int(actual) / fdStride
-
             var lockMatches: [(fd: Int32, sessionID: String)] = []
             var dbMatches: [(fd: Int32, sessionID: String)] = []
-            for i in 0..<count where fds[i].proc_fdtype == PROX_FDTYPE_VNODE {
-                var vinfo = vnode_fdinfowithpath()
-                let read = proc_pidfdinfo(pid, fds[i].proc_fd, PROC_PIDFDVNODEPATHINFO,
-                                          &vinfo, vnodeSize)
-                guard read == vnodeSize else { continue }
-                let path = withUnsafePointer(to: &vinfo.pvip.vip_path) {
-                    $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) {
-                        String(cString: $0)
-                    }
-                }
-                if let stem = matchSessionStem(path: path, prefixes: presencePrefixes, suffix: ".lock") {
-                    lockMatches.append((fd: fds[i].proc_fd, sessionID: stem))
-                } else if let stem = matchSessionStem(path: path, prefixes: conversationPrefixes, suffix: ".db") {
-                    dbMatches.append((fd: fds[i].proc_fd, sessionID: stem))
+            for entry in openVnodePaths(pid: pid) {
+                if let stem = matchSessionStem(path: entry.path, prefixes: presencePrefixes, suffix: ".lock") {
+                    lockMatches.append((fd: entry.fd, sessionID: stem))
+                } else if let stem = matchSessionStem(path: entry.path, prefixes: conversationPrefixes, suffix: ".db") {
+                    dbMatches.append((fd: entry.fd, sessionID: stem))
                 }
             }
             if let newest = lockMatches.max(by: { $0.fd < $1.fd }) {
@@ -264,6 +378,138 @@ enum AgentSessionTitle {
         return nil
     }
 
+    private static func lookupCursorActiveSessionID(pids: [pid_t],
+                                                    homeDirectory: URL) -> String? {
+        let chatsDir = homeDirectory.appendingPathComponent(".cursor/chats", isDirectory: true)
+        let prefixes = directoryPrefixes(for: chatsDir)
+
+        for pid in pids where pid > 0 {
+            var matches: [(fd: Int32, sessionID: String)] = []
+            for entry in openVnodePaths(pid: pid) {
+                guard let sessionID = matchNestedSessionComponent(
+                    path: entry.path,
+                    prefixes: prefixes,
+                    allowedLeafNames: ["store.db", "store.db-wal"]
+                ) else {
+                    continue
+                }
+                matches.append((fd: entry.fd, sessionID: sessionID))
+            }
+            if let newest = matches.max(by: { $0.fd < $1.fd }) {
+                return newest.sessionID
+            }
+        }
+        return nil
+    }
+
+    private struct GrokActiveSession: Decodable {
+        let sessionId: String?
+        let pid: Int32?
+
+        enum CodingKeys: String, CodingKey {
+            case sessionId = "session_id"
+            case pid
+        }
+    }
+
+    private static func lookupGrokActiveSessionID(pids: [pid_t],
+                                                  homeDirectory: URL) -> String? {
+        let livePIDs = Set(pids.filter { $0 > 0 })
+        guard !livePIDs.isEmpty else { return nil }
+
+        let activeURL = homeDirectory.appendingPathComponent(".grok/active_sessions.json",
+                                                             isDirectory: false)
+        if let data = readRegularFileData(at: activeURL),
+           let entries = try? JSONDecoder().decode([GrokActiveSession].self, from: data) {
+            for entry in entries.reversed() {
+                guard let pid = entry.pid, livePIDs.contains(pid),
+                      let sid = entry.sessionId,
+                      AgentResume.isValidSessionID(sid) else {
+                    continue
+                }
+                return sid
+            }
+        }
+
+        let sessionsDir = homeDirectory.appendingPathComponent(".grok/sessions", isDirectory: true)
+        let prefixes = directoryPrefixes(for: sessionsDir)
+        for pid in pids where pid > 0 {
+            var matches: [(fd: Int32, sessionID: String)] = []
+            for entry in openVnodePaths(pid: pid) {
+                guard let sessionID = matchNestedSessionComponent(
+                    path: entry.path,
+                    prefixes: prefixes,
+                    allowedLeafNames: nil
+                ) else {
+                    continue
+                }
+                matches.append((fd: entry.fd, sessionID: sessionID))
+            }
+            if let newest = matches.max(by: { $0.fd < $1.fd }) {
+                return newest.sessionID
+            }
+        }
+        return nil
+    }
+
+    private static func lookupOMPActiveSessionID(pids: [pid_t],
+                                                 homeDirectory: URL) -> String? {
+        let expectedSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+        for pid in pids where pid > 0 {
+            var bsdInfo = proc_bsdinfo()
+            let read = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsdInfo, expectedSize)
+            guard read == expectedSize else { continue }
+            guard bsdInfo.e_tdev != 0, bsdInfo.e_tdev != UInt32(bitPattern: -1) else { continue }
+            guard let rawTTY = devname(Int32(bitPattern: bsdInfo.e_tdev), S_IFCHR) else { continue }
+            let ttyName = String(cString: rawTTY)
+            if let sessionID = readOMPTerminalSessionID(ttyName: ttyName,
+                                                        homeDirectory: homeDirectory) {
+                return sessionID
+            }
+        }
+        return nil
+    }
+
+    /// Reads `<home>/.omp/agent/terminal-sessions/<ttyName>` and extracts the validated session ID
+    /// from line 2 (`.../<timestamp>_<sessionID>.jsonl` or `<sessionID>.jsonl`).
+    static func readOMPTerminalSessionID(ttyName: String, homeDirectory: URL) -> String? {
+        guard !ttyName.isEmpty, ttyName != ".", ttyName != "..", ttyName != "??",
+              !ttyName.contains("/") else {
+            return nil
+        }
+        let url = homeDirectory
+            .appendingPathComponent(".omp/agent/terminal-sessions", isDirectory: true)
+            .appendingPathComponent(ttyName, isDirectory: false)
+        guard let data = readRegularFileData(at: url),
+              let content = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        let lines = content.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        guard lines.count >= 2 else { return nil }
+        return extractOMPSessionID(from: String(lines[1]))
+    }
+
+    private static func extractOMPSessionID(from raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasSuffix(".jsonl") {
+            let fileName = (trimmed as NSString).lastPathComponent
+            let stem = String(fileName.dropLast(".jsonl".count))
+            if let underscore = stem.firstIndex(of: "_") {
+                let prefix = stem[..<underscore]
+                let after = String(stem[stem.index(after: underscore)...])
+                if let first = prefix.utf8.first,
+                   (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(first) {
+                    return AgentResume.isValidSessionID(after) ? after : nil
+                }
+                if AgentResume.isValidSessionID(stem) { return stem }
+                return AgentResume.isValidSessionID(after) ? after : nil
+            }
+            return AgentResume.isValidSessionID(stem) ? stem : nil
+        }
+        return AgentResume.isValidSessionID(trimmed) ? trimmed : nil
+    }
+
     private struct ClaudeSessionMetadata: Decodable {
         let pid: Int32?
         let sessionId: String?
@@ -274,13 +520,7 @@ enum AgentSessionTitle {
     }
 
     private static func readClaudeSessionFile(at url: URL) -> ClaudeSessionMetadata? {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              (attrs[.type] as? FileAttributeType) == .typeRegular,
-              let size = attrs[.size] as? NSNumber,
-              size.intValue > 0, size.intValue <= maxAnnotationFileBytes,
-              let data = try? Data(contentsOf: url) else {
-            return nil
-        }
+        guard let data = readRegularFileData(at: url) else { return nil }
         return try? JSONDecoder().decode(ClaudeSessionMetadata.self, from: data)
     }
 
@@ -363,10 +603,46 @@ enum AgentSessionTitle {
         return nil
     }
 
+    /// Matches `<prefix><bucket>/<sessionID>/<leaf...>` under `prefixes`, validating `<sessionID>`
+    /// with `AgentResume.isValidSessionID`. When `allowedLeafNames` is non-nil, requires an exact
+    /// 3-component tail whose leaf name is in the set.
+    private static func matchNestedSessionComponent(path: String, prefixes: [String],
+                                                    allowedLeafNames: Set<String>?) -> String? {
+        for prefix in prefixes where path.hasPrefix(prefix) {
+            let tail = path.dropFirst(prefix.count)
+            let parts = tail.split(separator: "/", omittingEmptySubsequences: false)
+            if let allowedLeafNames {
+                guard parts.count == 3, !parts[0].isEmpty,
+                      allowedLeafNames.contains(String(parts[2])) else {
+                    continue
+                }
+            } else {
+                guard parts.count >= 3, !parts[0].isEmpty, !parts[2].isEmpty else {
+                    continue
+                }
+            }
+            let sessionID = String(parts[1])
+            if AgentResume.isValidSessionID(sessionID) {
+                return sessionID
+            }
+        }
+        return nil
+    }
+
+    private static func supportsLaunchSessionID(_ agent: String) -> Bool {
+        switch agent {
+        case "antigravity", "claude-code", "cursor", "grok", "omp":
+            return true
+        default:
+            return false
+        }
+    }
+
     /// Reads the live process `argv` of `pids` to recover a session ID passed at launch (e.g.
-    /// `agy --conversation=<uuid>` or `claude --resume <uuid>`).
+    /// `agy --conversation=<uuid>`, `claude --resume <uuid>`, `cursor-agent --resume <uuid>`,
+    /// `grok -s <uuid>`, or `omp --session <path|uuid>`).
     static func lookupLaunchSessionID(agent: String, pids: [pid_t]) -> String? {
-        guard (agent == "antigravity" || agent == "claude-code"), !pids.isEmpty else { return nil }
+        guard supportsLaunchSessionID(agent), !pids.isEmpty else { return nil }
         for pid in pids where pid > 0 {
             if let args = ProcessScan.arguments(of: pid),
                let sessionID = parseLaunchSessionID(arguments: args, agent: agent) {
@@ -381,7 +657,7 @@ enum AgentSessionTitle {
     /// fallback before process scan completes.
     static func parseLaunchSessionID(terminalCommand: String?, agent: String,
                                      processNames: [String]) -> String? {
-        guard (agent == "antigravity" || agent == "claude-code"),
+        guard supportsLaunchSessionID(agent),
               let terminalCommand else { return nil }
         let cleaned = ProgramStatusReport.displayText(terminalCommand)
         guard !cleaned.isEmpty,
@@ -393,7 +669,7 @@ enum AgentSessionTitle {
     }
 
     /// Extracts a session ID passed via CLI resume flags (`--conversation`, `--resume`, `-r`,
-    /// `--session-id`).
+    /// `--session-id`, `-s`, `--session`, `--restore`).
     static func parseLaunchSessionID(arguments: [String], agent: String) -> String? {
         guard !arguments.isEmpty else { return nil }
         let valueFlags: Set<String>
@@ -405,8 +681,24 @@ enum AgentSessionTitle {
         case "claude-code":
             valueFlags = ["--resume", "-resume", "-r", "--session-id", "-session-id"]
             eqPrefixes = ["--resume=", "-resume=", "-r=", "--session-id=", "-session-id="]
+        case "cursor":
+            valueFlags = ["--resume", "-resume", "-r"]
+            eqPrefixes = ["--resume=", "-resume=", "-r="]
+        case "grok":
+            valueFlags = ["--resume", "-resume", "-r", "--session-id", "-session-id", "-s"]
+            eqPrefixes = ["--resume=", "-resume=", "-r=", "--session-id=", "-session-id=", "-s="]
+        case "omp":
+            valueFlags = ["--resume", "-resume", "-r", "--session", "-session", "--restore", "-restore"]
+            eqPrefixes = ["--resume=", "-resume=", "-r=", "--session=", "-session=", "--restore=", "-restore="]
         default:
             return nil
+        }
+
+        func validated(_ raw: String) -> String? {
+            if agent == "omp" {
+                return extractOMPSessionID(from: raw)
+            }
+            return AgentResume.isValidSessionID(raw) ? raw : nil
         }
 
         var idx = 0
@@ -414,11 +706,11 @@ enum AgentSessionTitle {
             let arg = arguments[idx]
             for prefix in eqPrefixes where arg.hasPrefix(prefix) {
                 let raw = stripMatchingQuotes(String(arg.dropFirst(prefix.count)))
-                if AgentResume.isValidSessionID(raw) { return raw }
+                if let sessionID = validated(raw) { return sessionID }
             }
             if valueFlags.contains(arg), idx + 1 < arguments.count {
                 let raw = stripMatchingQuotes(arguments[idx + 1])
-                if AgentResume.isValidSessionID(raw) { return raw }
+                if let sessionID = validated(raw) { return sessionID }
                 idx += 2
                 continue
             }
@@ -446,6 +738,11 @@ enum AgentSessionTitle {
     /// - Antigravity: `annotations/<id>.pbtxt` first for `/rename` titles, then
     ///   `conversation_summaries.db` for auto-generated / reconciled titles.
     /// - Claude Code: `~/.claude/sessions/<pid>.json` (`name`, skipping `"derived"` placeholders).
+    /// - Cursor: `~/.cursor/chats/<hash>/<id>/meta.json` (`title`).
+    /// - Grok: `~/.grok/sessions/*/<id>/summary.json` when `title_is_manual == true`, then
+    ///   `~/.grok/sessions/session_search.sqlite` (`session_docs.title`), falling back to
+    ///   `summary.json` (`generated_title` / `session_summary`).
+    /// - OMP: `~/.omp/agent/history.db` (`session_titles.title`).
     static func lookupLocalTitle(agent: String, sessionID: String,
                                  homeDirectory: URL) -> String? {
         guard AgentResume.isValidSessionID(sessionID) else { return nil }
@@ -458,18 +755,116 @@ enum AgentSessionTitle {
             return readAntigravitySummaryTitle(baseDir: baseDir, sessionID: sessionID)
         case "claude-code":
             return readClaudeSessionTitle(homeDirectory: homeDirectory, sessionID: sessionID)
+        case "cursor":
+            return readCursorChatTitle(homeDirectory: homeDirectory, sessionID: sessionID)
+        case "grok":
+            return readGrokSessionTitle(homeDirectory: homeDirectory, sessionID: sessionID)
+        case "omp":
+            let dbURL = homeDirectory.appendingPathComponent(".omp/agent/history.db", isDirectory: false)
+            return readSQLiteTitle(
+                dbURL: dbURL,
+                sql: "SELECT title FROM session_titles WHERE session_id = ?1 LIMIT 1;",
+                sessionID: sessionID
+            )
         default:
             return nil
         }
     }
 
+    private struct CursorChatMetadata: Decodable {
+        let title: String?
+    }
+
+    private static func readCursorChatTitle(homeDirectory: URL, sessionID: String) -> String? {
+        let chatsDir = homeDirectory.appendingPathComponent(".cursor/chats", isDirectory: true)
+        guard let workspaceDirs = try? FileManager.default.contentsOfDirectory(
+            at: chatsDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+        for workspaceDir in workspaceDirs {
+            guard (try? workspaceDir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
+                continue
+            }
+            let metaURL = workspaceDir
+                .appendingPathComponent(sessionID, isDirectory: true)
+                .appendingPathComponent("meta.json", isDirectory: false)
+            guard let data = readRegularFileData(at: metaURL),
+                  let meta = try? JSONDecoder().decode(CursorChatMetadata.self, from: data),
+                  let rawTitle = meta.title else {
+                continue
+            }
+            let cleaned = ProgramStatusReport.displayText(rawTitle)
+            if !cleaned.isEmpty { return cleaned }
+        }
+        return nil
+    }
+
+    private struct GrokSessionSummary: Decodable {
+        let generatedTitle: String?
+        let sessionSummary: String?
+        let titleIsManual: Bool?
+
+        enum CodingKeys: String, CodingKey {
+            case generatedTitle = "generated_title"
+            case sessionSummary = "session_summary"
+            case titleIsManual = "title_is_manual"
+        }
+
+        var preferredTitle: String? {
+            for raw in [generatedTitle, sessionSummary] {
+                if let raw {
+                    let cleaned = ProgramStatusReport.displayText(raw)
+                    if !cleaned.isEmpty { return cleaned }
+                }
+            }
+            return nil
+        }
+    }
+
+    private static func readGrokSessionSummary(sessionsDir: URL, sessionID: String) -> GrokSessionSummary? {
+        guard let cwdDirs = try? FileManager.default.contentsOfDirectory(
+            at: sessionsDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+        for cwdDir in cwdDirs {
+            guard (try? cwdDir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
+                continue
+            }
+            let summaryURL = cwdDir
+                .appendingPathComponent(sessionID, isDirectory: true)
+                .appendingPathComponent("summary.json", isDirectory: false)
+            guard let data = readRegularFileData(at: summaryURL),
+                  let summary = try? JSONDecoder().decode(GrokSessionSummary.self, from: data) else {
+                continue
+            }
+            return summary
+        }
+        return nil
+    }
+
+    private static func readGrokSessionTitle(homeDirectory: URL, sessionID: String) -> String? {
+        let sessionsDir = homeDirectory.appendingPathComponent(".grok/sessions", isDirectory: true)
+        let summary = readGrokSessionSummary(sessionsDir: sessionsDir, sessionID: sessionID)
+        if summary?.titleIsManual == true, let manualTitle = summary?.preferredTitle {
+            return manualTitle
+        }
+        let dbURL = sessionsDir.appendingPathComponent("session_search.sqlite", isDirectory: false)
+        if let indexed = readSQLiteTitle(
+            dbURL: dbURL,
+            sql: "SELECT title FROM session_docs WHERE session_id = ?1 LIMIT 1;",
+            sessionID: sessionID
+        ) {
+            return indexed
+        }
+        return summary?.preferredTitle
+    }
+
     private static func readAntigravityAnnotationTitle(baseDir: URL, sessionID: String) -> String? {
         let url = baseDir.appendingPathComponent("annotations/\(sessionID).pbtxt", isDirectory: false)
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              (attrs[.type] as? FileAttributeType) == .typeRegular,
-              let size = attrs[.size] as? NSNumber,
-              size.intValue > 0, size.intValue <= maxAnnotationFileBytes,
-              let content = try? String(contentsOf: url, encoding: .utf8) else {
+        guard let data = readRegularFileData(at: url),
+              let content = String(data: data, encoding: .utf8) else {
             return nil
         }
         return parseProtobufTextTitle(content)
@@ -578,6 +973,14 @@ enum AgentSessionTitle {
 
     private static func readAntigravitySummaryTitle(baseDir: URL, sessionID: String) -> String? {
         let dbURL = baseDir.appendingPathComponent("conversation_summaries.db", isDirectory: false)
+        return readSQLiteTitle(
+            dbURL: dbURL,
+            sql: "SELECT title FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1;",
+            sessionID: sessionID
+        )
+    }
+
+    private static func readSQLiteTitle(dbURL: URL, sql: String, sessionID: String) -> String? {
         guard FileManager.default.fileExists(atPath: dbURL.path) else { return nil }
 
         var db: OpaquePointer?
@@ -589,7 +992,6 @@ enum AgentSessionTitle {
         defer { sqlite3_close(db) }
         sqlite3_busy_timeout(db, 20)
 
-        let sql = "SELECT title FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1;"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
             return nil

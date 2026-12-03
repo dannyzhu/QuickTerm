@@ -76,6 +76,34 @@ final class ControlServerTests: XCTestCase {
                              "a symlink for a path means somebody else gets to pick where we write")
     }
 
+    func testBindsUnderSlashTmpCanonicalizingSystemSymlinkWhileRefusingUserSymlink() throws {
+        let tag = UUID().uuidString.prefix(8)
+        let subPath = "/tmp/qtc-sub-\(tag)/test.sock"
+        let subDir = "/private/tmp/qtc-sub-\(tag)"
+        defer { try? FileManager.default.removeItem(atPath: subDir) }
+
+        let prepared = try ControlSocket.prepare(preferred: subPath, allowFallback: false)
+        XCTAssertEqual(prepared, "/private/tmp/qtc-sub-\(tag)/test.sock")
+        let server = try makeServer(at: subPath)
+        defer { server.stop() }
+        XCTAssertEqual(server.socketPath, "/private/tmp/qtc-sub-\(tag)/test.sock")
+
+        let targetDir = "/private/tmp/qtc-real-\(tag)"
+        let linkDir = "/tmp/qtc-link-\(tag)"
+        try FileManager.default.createDirectory(atPath: targetDir, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        try FileManager.default.createSymbolicLink(atPath: linkDir, withDestinationPath: targetDir)
+        defer {
+            try? FileManager.default.removeItem(atPath: "/private/tmp/qtc-link-\(tag)")
+            try? FileManager.default.removeItem(atPath: targetDir)
+        }
+        XCTAssertThrowsError(try ControlSocket.prepare(preferred: "\(linkDir)/test.sock", allowFallback: false)) { error in
+            guard case ControlSocket.SocketError.symlink = error else {
+                return XCTFail("expected symlink error for user directory symlink, got \(error)")
+            }
+        }
+    }
+
     func testRefusesToDeleteANonSocketFile() throws {
         let path = try tempSocketPath()
         FileManager.default.createFile(atPath: path, contents: Data("not a socket".utf8))

@@ -296,4 +296,133 @@ final class AgentResumeTests: XCTestCase {
                        AgentResumeRecord(agent: "antigravity", session: sessionID),
                        "a second quit before any new prompt still captures the exact resumed session")
     }
+
+    // MARK: OSC 7501 foreground-matched programRunning
+
+    func testProgramRunningKeepsForegroundMatchedPiPanesAndSuppressesDirectoryConflicts() {
+        let withSession = UUID()
+        let uniqueLatest = UUID()
+        let conflictA = UUID()
+        let conflictB = UUID()
+        let unstatusedRival = UUID()
+        let aloneWithRival = UUID()
+        let notRunning = UUID()
+
+        let since = Date(timeIntervalSince1970: 1_700_000_000)
+        let sessionID = "11111111-1111-4111-8111-111111111111"
+
+        func piStatus(session: String? = nil) -> AgentStatus {
+            AgentStatus(agent: "pi", name: "Pi", state: .idle, since: since,
+                        evidence: .programStatus, sessionID: session)
+        }
+
+        let records = AgentResume.records(
+            statuses: [
+                withSession: piStatus(session: sessionID),
+                uniqueLatest: piStatus(),
+                conflictA: piStatus(),
+                conflictB: piStatus(),
+                aloneWithRival: piStatus(),
+                notRunning: piStatus(session: "22222222-2222-4222-8222-222222222222")
+            ],
+            running: [:],
+            programRunning: [
+                withSession: ["pi"],
+                uniqueLatest: ["pi"],
+                conflictA: ["pi"],
+                conflictB: ["pi"],
+                aloneWithRival: ["pi"],
+                unstatusedRival: ["pi"]
+            ],
+            directories: [
+                withSession: "/tmp/shared-dir",
+                uniqueLatest: "/tmp/unique-dir",
+                conflictA: "/tmp/conflict-dir",
+                conflictB: "/tmp/./conflict-dir/",
+                aloneWithRival: "/tmp/rival-dir",
+                unstatusedRival: "/tmp/rival-dir",
+                notRunning: "/tmp/stopped-dir"
+            ]
+        )
+
+        XCTAssertEqual(records[withSession],
+                       AgentResumeRecord(agent: "pi", session: sessionID))
+        XCTAssertEqual(records[uniqueLatest],
+                       AgentResumeRecord(agent: "pi", session: nil))
+        XCTAssertNil(records[conflictA],
+                     "two foreground-matched pi panes in the same directory must suppress latest")
+        XCTAssertNil(records[conflictB],
+                     "paths are compared standardized for programRunning rivals too")
+        XCTAssertNil(records[aloneWithRival],
+                     "an unstatused programRunning rival in the same directory must suppress latest")
+        XCTAssertNil(records[notRunning],
+                     "a pi status without process scan or foreground-matched programRunning is dropped")
+    }
+
+    func testQuitRefreshResolvesLiveSessionIDBeforeCaptureDisambiguatingSharedDirectory() throws {
+        let appDelegate = try XCTUnwrap(NSApp.delegate as? AppDelegate)
+        let host = try XCTUnwrap(appDelegate.screens.primary)
+        let surfaceA = try pane()
+        let surfaceB = try pane()
+        surfaceA.pwd = "/tmp/shared-workspace"
+        surfaceB.pwd = "/tmp/shared-workspace"
+
+        let locator = NoticeLocatorStub()
+        for surface in [surfaceA, surfaceB] {
+            locator.entries[surface.id] = .init(
+                pane: surface, controller: host, workspace: 0,
+                activity: PaneActivity(appActive: false, screenKey: false,
+                                       workspaceVisible: false, focused: false))
+        }
+
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let center = NoticeCenter(locator: locator, clock: { now })
+        let programs = ProgramStatusStore(clock: { now })
+        var activeSessionsByPID: [pid_t: String] = [:]
+        let registry = AgentRegistry(
+            rules: [try AgentRules.parse(Self.antigravity)],
+            center: center, locator: locator, programStatus: programs, clock: { now })
+        registry.activeSessionLookup = { _, pids in
+            for pid in pids {
+                if let sid = activeSessionsByPID[pid] { return sid }
+            }
+            return nil
+        }
+        registry.settings.enabled = ["antigravity"]
+        registry.listenToProgramStatus()
+
+        let sessionA = "11111111-1111-4111-8111-111111111111"
+        let sessionB = "22222222-2222-4222-8222-222222222222"
+
+        // Both panes start with OSC 7501 idle and process presence before any session id is known.
+        programs.receive(
+            ProgramStatusReport(state: .idle, kind: nil, progress: nil, id: [],
+                                app: "antigravity", title: nil, message: nil),
+            pane: surfaceA.id, foregroundGroup: 101)
+        programs.receive(
+            ProgramStatusReport(state: .idle, kind: nil, progress: nil, id: [],
+                                app: "antigravity", title: nil, message: nil),
+            pane: surfaceB.id, foregroundGroup: 102)
+        registry.apply(.processes(running("antigravity", pid: 101)), pane: surfaceA.id)
+        registry.apply(.processes(running("antigravity", pid: 102)), pane: surfaceB.id)
+        XCTAssertNil(registry.status(pane: surfaceA.id)?.sessionID)
+        XCTAssertNil(registry.status(pane: surfaceB.id)?.sessionID)
+
+        // Later each agy process opens its own conversation lock on disk without firing a hook.
+        activeSessionsByPID = [101: sessionA, 102: sessionB]
+        for surface in [surfaceA, surfaceB] {
+            _ = registry.statusRefreshingSessionTitle(pane: surface.id)
+        }
+
+        AgentResume.capture(into: [surfaceA, surfaceB], enabled: true, statuses: registry.allStatuses) {
+            ProcessScan.Result(byPane: [
+                surfaceA.id: self.running("antigravity", pid: 101),
+                surfaceB.id: self.running("antigravity", pid: 102),
+            ])
+        }
+        XCTAssertEqual(surfaceA.agentResumeRecord,
+                       AgentResumeRecord(agent: "antigravity", session: sessionA))
+        XCTAssertEqual(surfaceB.agentResumeRecord,
+                       AgentResumeRecord(agent: "antigravity", session: sessionB))
+    }
 }

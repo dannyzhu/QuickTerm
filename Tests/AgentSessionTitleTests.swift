@@ -447,4 +447,415 @@ final class AgentSessionTitleTests: XCTestCase {
             "2026-12-01 Performance Tuning"
         )
     }
+
+    // MARK: - Pi and OMP OSC 0/2 title normalization
+
+    @MainActor
+    func testFromTerminalTitleNormalizesPiTitlesAndDeduplicatesInPicker() {
+        let cwd = "/tmp/quickterm"
+        XCTAssertNil(
+            AgentSessionTitle.fromTerminalTitle(
+                "\u{03C0} - quickterm",
+                agentName: "Pi",
+                processNames: ["pi"],
+                cwd: cwd
+            )
+        )
+
+        let extracted = AgentSessionTitle.fromTerminalTitle(
+            "\u{03C0} - Refactor auth - quickterm",
+            agentName: "Pi",
+            processNames: ["pi"],
+            cwd: cwd
+        )
+        XCTAssertEqual(extracted, "Refactor auth")
+
+        // Plain titles without a pi prefix must not be rejected just for matching cwd basename.
+        XCTAssertEqual(
+            AgentSessionTitle.fromTerminalTitle(
+                "quickterm",
+                agentName: "Pi",
+                processNames: ["pi"],
+                cwd: cwd
+            ),
+            "quickterm"
+        )
+
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let status = AgentStatus(
+            agent: "pi",
+            name: "Pi",
+            state: .working,
+            message: "Refactor auth",
+            since: now,
+            evidence: .programStatus
+        )
+        let item = AgentPickerItem(
+            paneID: UUID(),
+            screenNumber: 1,
+            showScreenPrefix: false,
+            workspaceNumber: 1,
+            paneNumber: 1,
+            customTitle: nil,
+            sessionTitle: extracted,
+            status: status
+        )
+        let formatted = item.formatted(now: now, language: .en)
+        XCTAssertEqual(formatted.sessionNameText, "Refactor auth")
+        XCTAssertEqual(formatted.descriptionText, "\u{2014}")
+    }
+
+    func testFromTerminalTitleNormalizesOMPTitles() {
+        let cwd = "/tmp/quickterm"
+        XCTAssertNil(
+            AgentSessionTitle.fromTerminalTitle(
+                "\u{03C0}: quickterm",
+                agentName: "OMP",
+                processNames: ["omp"],
+                cwd: cwd
+            )
+        )
+        XCTAssertNil(
+            AgentSessionTitle.fromTerminalTitle(
+                "\u{03C0} \u{280B} quickterm",
+                agentName: "OMP",
+                processNames: ["omp"],
+                cwd: cwd
+            )
+        )
+
+        let cases = [
+            "\u{03C0}: Build parser",
+            "\u{03C0} > Build parser",
+            "\u{03C0} : Build parser",
+            "\u{03C0} ! Build parser",
+            "\u{03C0} \u{280B} Build parser"
+        ]
+        for raw in cases {
+            XCTAssertEqual(
+                AgentSessionTitle.fromTerminalTitle(
+                    raw,
+                    agentName: "OMP",
+                    processNames: ["omp"],
+                    cwd: cwd
+                ),
+                "Build parser",
+                "Failed to normalize OMP title: \(raw)"
+            )
+        }
+    }
+
+    // MARK: - Cursor, Grok, and OMP launch flags and local metadata
+
+    func testParseLaunchSessionIDHandlesCursorGrokAndOMPFlags() {
+        let id = "01a18bbb-ff4b-71ef-ad3a-480785a5024e"
+
+        // Cursor CLI flags.
+        XCTAssertEqual(
+            AgentSessionTitle.parseLaunchSessionID(
+                arguments: ["cursor-agent", "--resume", id], agent: "cursor"),
+            id
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.parseLaunchSessionID(
+                arguments: ["cursor-agent", "-r=\(id)"], agent: "cursor"),
+            id
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.parseLaunchSessionID(
+                terminalCommand: "cursor-agent --resume \(id)",
+                agent: "cursor",
+                processNames: ["cursor-agent"]),
+            id
+        )
+
+        // Grok CLI flags.
+        XCTAssertEqual(
+            AgentSessionTitle.parseLaunchSessionID(
+                arguments: ["grok", "--resume", id], agent: "grok"),
+            id
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.parseLaunchSessionID(
+                arguments: ["grok", "-r", id], agent: "grok"),
+            id
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.parseLaunchSessionID(
+                arguments: ["grok", "--session-id=\(id)"], agent: "grok"),
+            id
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.parseLaunchSessionID(
+                arguments: ["grok", "-s", id], agent: "grok"),
+            id
+        )
+
+        // OMP CLI flags including .jsonl session file paths.
+        XCTAssertEqual(
+            AgentSessionTitle.parseLaunchSessionID(
+                arguments: ["omp", "--resume", id], agent: "omp"),
+            id
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.parseLaunchSessionID(
+                arguments: ["omp", "--restore=\(id)"], agent: "omp"),
+            id
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.parseLaunchSessionID(
+                arguments: [
+                    "omp",
+                    "--session",
+                    "/tmp/.omp/agent/sessions/-repo/2026-10-30T07-35-16-043Z_\(id).jsonl"
+                ],
+                agent: "omp"),
+            id
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.parseLaunchSessionID(
+                arguments: ["omp", "-r=/tmp/\(id).jsonl"], agent: "omp"),
+            id
+        )
+        XCTAssertNil(
+            AgentSessionTitle.parseLaunchSessionID(
+                arguments: ["omp", "--session", "/tmp/2026-10-30T07-35-16-043Z_bad.jsonl"],
+                agent: "omp")
+        )
+    }
+
+    func testCursorActiveSessionFDAndLocalTitleLookup() throws {
+        let sessionID = "66666666-6666-4666-8666-666666666666"
+        let chatDir = tempHome.appendingPathComponent(
+            ".cursor/chats/01db5834b5f6ce8993163236da13cc58/\(sessionID)",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: chatDir, withIntermediateDirectories: true)
+
+        let storeURL = chatDir.appendingPathComponent("store.db")
+        try Data().write(to: storeURL)
+        let metaURL = chatDir.appendingPathComponent("meta.json")
+        try """
+        {"schemaVersion":1,"title":"Cursor Auth Refactor","cwd":"/tmp/quickterm"}
+        """.write(to: metaURL, atomically: true, encoding: .utf8)
+
+        let fd = Darwin.open(storeURL.path, O_RDONLY)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        var closed = false
+        defer {
+            if !closed && fd >= 0 { _ = Darwin.close(fd) }
+        }
+
+        XCTAssertEqual(
+            AgentSessionTitle.lookupActiveSessionID(agent: "cursor", pids: [getpid()],
+                                                    homeDirectory: tempHome),
+            sessionID
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.lookupLocalTitle(agent: "cursor", sessionID: sessionID,
+                                               homeDirectory: tempHome),
+            "Cursor Auth Refactor"
+        )
+
+        _ = Darwin.close(fd)
+        closed = true
+        XCTAssertNil(
+            AgentSessionTitle.lookupActiveSessionID(agent: "cursor", pids: [getpid()],
+                                                    homeDirectory: tempHome)
+        )
+    }
+
+    private func createGrokSearchDB(rows: [(String, String)]) throws {
+        let sessionsDir = tempHome.appendingPathComponent(".grok/sessions", isDirectory: true)
+        try FileManager.default.createDirectory(at: sessionsDir, withIntermediateDirectories: true)
+        let dbURL = sessionsDir.appendingPathComponent("session_search.sqlite")
+
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbURL.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+
+        let createSQL = """
+        CREATE TABLE session_docs (
+            session_id TEXT PRIMARY KEY,
+            cwd TEXT NOT NULL DEFAULT '',
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            title TEXT NOT NULL DEFAULT '',
+            content TEXT NOT NULL DEFAULT '',
+            content_hash TEXT NOT NULL DEFAULT ''
+        );
+        """
+        XCTAssertEqual(sqlite3_exec(db, createSQL, nil, nil, nil), SQLITE_OK)
+
+        let insertSQL = "INSERT INTO session_docs (session_id, title) VALUES (?1, ?2);"
+        var stmt: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(db, insertSQL, -1, &stmt, nil), SQLITE_OK)
+        defer { sqlite3_finalize(stmt) }
+
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        for (id, title) in rows {
+            sqlite3_reset(stmt)
+            sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, transient)
+            sqlite3_bind_text(stmt, 2, (title as NSString).utf8String, -1, transient)
+            XCTAssertEqual(sqlite3_step(stmt), SQLITE_DONE)
+        }
+    }
+
+    func testGrokActiveSessionAndLocalTitleLookup() throws {
+        let activeID = "77777777-7777-4777-8777-777777777777"
+        let manualID = "88888888-8888-4888-8888-888888888888"
+        let fallbackID = "99999999-9999-4999-8999-999999999999"
+
+        let grokDir = tempHome.appendingPathComponent(".grok", isDirectory: true)
+        try FileManager.default.createDirectory(at: grokDir, withIntermediateDirectories: true)
+        let activeJSON = """
+        [
+          {"session_id":"\(activeID)","pid":\(getpid()),"pid_start":1,"cwd":"/tmp/repo","opened_at":"2026-12-01T00:00:00Z"}
+        ]
+        """
+        try activeJSON.write(
+            to: grokDir.appendingPathComponent("active_sessions.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.lookupActiveSessionID(agent: "grok", pids: [getpid()],
+                                                    homeDirectory: tempHome),
+            activeID
+        )
+
+        // Fallback to open FD under .grok/sessions/<encodedCwd>/<sessionID>/ when PID is not in active_sessions.json.
+        try "[]".write(
+            to: grokDir.appendingPathComponent("active_sessions.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let encodedCwdDir = tempHome.appendingPathComponent(
+            ".grok/sessions/%2Ftmp%2Frepo/\(manualID)",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: encodedCwdDir, withIntermediateDirectories: true)
+        let updatesURL = encodedCwdDir.appendingPathComponent("updates.jsonl")
+        try Data().write(to: updatesURL)
+        let fd = Darwin.open(updatesURL.path, O_RDONLY)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { if fd >= 0 { _ = Darwin.close(fd) } }
+        XCTAssertEqual(
+            AgentSessionTitle.lookupActiveSessionID(agent: "grok", pids: [getpid()],
+                                                    homeDirectory: tempHome),
+            manualID
+        )
+
+        // Title precedence: manual summary.json > session_search.sqlite > summary.json fallback.
+        try createGrokSearchDB(rows: [
+            (activeID, "Indexed Search Title"),
+            (manualID, "Stale Indexed Title")
+        ])
+        try """
+        {"generated_title":"Manual Grok Rename","session_summary":"Old summary","title_is_manual":true}
+        """.write(
+            to: encodedCwdDir.appendingPathComponent("summary.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let fallbackDir = tempHome.appendingPathComponent(
+            ".grok/sessions/%2Ftmp%2Frepo/\(fallbackID)",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: fallbackDir, withIntermediateDirectories: true)
+        try """
+        {"session_summary":"Summary Fallback Title"}
+        """.write(
+            to: fallbackDir.appendingPathComponent("summary.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        XCTAssertEqual(
+            AgentSessionTitle.lookupLocalTitle(agent: "grok", sessionID: activeID,
+                                               homeDirectory: tempHome),
+            "Indexed Search Title"
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.lookupLocalTitle(agent: "grok", sessionID: manualID,
+                                               homeDirectory: tempHome),
+            "Manual Grok Rename"
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.lookupLocalTitle(agent: "grok", sessionID: fallbackID,
+                                               homeDirectory: tempHome),
+            "Summary Fallback Title"
+        )
+    }
+
+    func testOMPTerminalSessionIDAndHistoryDBLookup() throws {
+        let sessionID = "01a18bbb-ff4b-71ef-ad3a-480785a5024e"
+        let plainID = "01a0e837-506b-779c-bef1-470056363419"
+
+        let terminalDir = tempHome.appendingPathComponent(".omp/agent/terminal-sessions",
+                                                          isDirectory: true)
+        try FileManager.default.createDirectory(at: terminalDir, withIntermediateDirectories: true)
+
+        try """
+        /Users/Danny/Documents/workspace/quickterm
+        /Users/Danny/.omp/agent/sessions/-repo/2026-10-30T07-35-16-043Z_\(sessionID).jsonl
+        extra-metadata-line
+        """.write(
+            to: terminalDir.appendingPathComponent("ttys042"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try """
+        /Users/Danny/Documents/workspace/quickterm
+        /Users/Danny/.omp/agent/sessions/-repo/\(plainID).jsonl
+        """.write(
+            to: terminalDir.appendingPathComponent("ttys043"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        XCTAssertEqual(
+            AgentSessionTitle.readOMPTerminalSessionID(ttyName: "ttys042",
+                                                       homeDirectory: tempHome),
+            sessionID
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.readOMPTerminalSessionID(ttyName: "ttys043",
+                                                       homeDirectory: tempHome),
+            plainID
+        )
+        XCTAssertNil(
+            AgentSessionTitle.readOMPTerminalSessionID(ttyName: "../secret",
+                                                       homeDirectory: tempHome)
+        )
+
+        let dbURL = tempHome.appendingPathComponent(".omp/agent/history.db")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbURL.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+
+        let createSQL = """
+        CREATE TABLE session_titles (
+            session_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            updated_at INTEGER NOT NULL DEFAULT 0
+        );
+        """
+        XCTAssertEqual(sqlite3_exec(db, createSQL, nil, nil, nil), SQLITE_OK)
+
+        let insertSQL = "INSERT INTO session_titles (session_id, title) VALUES (?1, ?2);"
+        var stmt: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(db, insertSQL, -1, &stmt, nil), SQLITE_OK)
+        defer { sqlite3_finalize(stmt) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(stmt, 1, (sessionID as NSString).utf8String, -1, transient)
+        sqlite3_bind_text(stmt, 2, ("OMP History Title" as NSString).utf8String, -1, transient)
+        XCTAssertEqual(sqlite3_step(stmt), SQLITE_DONE)
+
+        XCTAssertEqual(
+            AgentSessionTitle.lookupLocalTitle(agent: "omp", sessionID: sessionID,
+                                               homeDirectory: tempHome),
+            "OMP History Title"
+        )
+    }
 }

@@ -162,11 +162,15 @@ enum AgentStateReducer {
                         status.sessionTitle = nil
                     }
                     status.sessionID = session
+                } else if payload.status == "clear" {
+                    status.sessionID = nil
+                    status.sessionTitle = nil
                 }
                 return AgentReduction(status: status, kind: .none)
             }
             guard let session else { return AgentReduction(status: nil, kind: .none) }
-            let hasProcessRule = !rules.process.isEmpty || !rules.processPath.isEmpty
+            let hasProcessRule = (!rules.process.isEmpty || !rules.processPath.isEmpty)
+                && rules.install?.shape != .pi
             return AgentReduction(
                 status: AgentStatus(agent: rules.id, name: rules.name, state: .unknown,
                                     since: now, evidence: .process, sessionID: session,

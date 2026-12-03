@@ -71,12 +71,12 @@ final class ControlSocket {
     /// tests do), never quietly move somewhere else — otherwise a test with an over-long path
     /// would go and take the $TMPDIR socket out from under the QuickTerm the user is running
     static func prepare(preferred: String, allowFallback: Bool = true) throws -> String {
-        var path = preferred
+        var path = ControlPaths.canonicalizeSystemTempPrefix(preferred)
         if !ControlPaths.fits(path) {
             guard allowFallback else { throw SocketError.pathTooLong(path) }
             let fallback = ControlPaths.fallbackSocketPath
             logger.warning("Control socket path is over the 104-byte sun_path limit, falling back to \(fallback, privacy: .public)")
-            path = fallback
+            path = ControlPaths.canonicalizeSystemTempPrefix(fallback)
             guard ControlPaths.fits(path) else { throw SocketError.pathTooLong(path) }
         }
         let directory = (path as NSString).deletingLastPathComponent
@@ -86,10 +86,13 @@ final class ControlSocket {
     }
 
     static func prepareDirectory(_ directory: String) throws {
+        let directory = ControlPaths.canonicalizeSystemTempPrefix(directory)
         var st = stat()
         if lstat(directory, &st) == 0 {
             if (st.st_mode & S_IFMT) == S_IFLNK { throw SocketError.symlink(directory) }
-            if (st.st_mode & 0o077) != 0, chmod(directory, 0o700) != 0 {
+            let isStickySystemTemp = directory == "/private/tmp"
+                && st.st_uid == 0 && (st.st_mode & S_ISVTX) != 0
+            if !isStickySystemTemp, (st.st_mode & 0o077) != 0, chmod(directory, 0o700) != 0 {
                 throw SocketError.insecureDirectory(directory)
             }
         } else {
@@ -106,6 +109,7 @@ final class ControlSocket {
     /// The probe: if it connects, a real instance is listening, so leave it alone;
     /// ECONNREFUSED / ENOENT mean stale leftovers, so delete them
     static func reclaimStaleSocket(at path: String) throws {
+        let path = ControlPaths.canonicalizeSystemTempPrefix(path)
         var st = stat()
         guard lstat(path, &st) == 0 else { return }
         if (st.st_mode & S_IFMT) == S_IFLNK { throw SocketError.symlink(path) }

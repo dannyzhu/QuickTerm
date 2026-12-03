@@ -245,6 +245,11 @@ final class AppSession {
         guard !restoreExported, let restoreStore else { return }
         restoreExported = true
         let panes = RestoreExporter.terminalPanes(of: screens.controllers)
+        if settings.restoreAgentResume, !AppDelegate.isRunningTests {
+            for pane in panes {
+                _ = AgentRegistry.shared.statusRefreshingSessionTitle(pane: pane.id)
+            }
+        }
         // Spec decision 13: one synchronous scan, so only an agent still running now is offered.
         // A test host never walks the real process table.
         AgentResume.capture(into: panes, enabled: settings.restoreAgentResume,

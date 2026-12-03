@@ -1,0 +1,26 @@
+# QuickTerm agent rules — Grok CLI.
+# Grok emits native OSC 7501 program-status sequences (`app=grok`), so its live state and alarms
+# come from `ProgramStatusStore` without waiting on folder trust. Hooks in `~/.grok/hooks/`
+# record the active `session_id` (`= "session"`) without claiming hook state precedence.
+id = "grok"
+name = "Grok"
+process = ["grok"]
+# `~/.grok/bin/grok` symlinks to `~/.grok/downloads/grok-<version>-<target>`, so `proc_pidpath`
+# carries the versioned target binary name rather than `grok`.
+process-path = ["/.grok/downloads/grok-"]
+
+[fields]
+session = "$.session_id"
+
+[hooks]
+SessionStart     = "session"
+UserPromptSubmit = "session"
+
+[install]
+shape     = "grok"
+config    = "~/.grok/hooks/quickterm-agent-state.json"
+lifecycle = ["SessionStart", "UserPromptSubmit"]
+
+[resume]
+session = ["grok", "--resume", "{session}"]
+latest  = ["grok", "--continue"]

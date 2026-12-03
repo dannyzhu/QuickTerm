@@ -1,0 +1,22 @@
+# QuickTerm agent rules — Pi Coding Agent (`pi`).
+# Pi emits native OSC 7501 program-status sequences (`app=pi`), so live state and alarms come
+# from `ProgramStatusStore`. A lightweight extension in `~/.pi/agent/extensions/` records the
+# persisted TUI `session_id` (`= "session"`) so quit-time restore can run `pi --session <id>`.
+id = "pi"
+name = "Pi"
+process = ["pi"]
+
+[fields]
+session = "$.session_id"
+
+[hooks]
+session_start = "session"
+
+[install]
+shape     = "pi"
+config    = "~/.pi/agent/extensions/quickterm-agent-state.ts"
+lifecycle = ["session_start"]
+
+[resume]
+session = ["pi", "--session", "{session}"]
+latest  = ["pi", "--continue"]

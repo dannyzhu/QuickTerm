@@ -27,6 +27,112 @@ struct HookConfigEditor {
     static let writeOptions: JSONSerialization.WritingOptions =
         [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
 
+    /// First line of QuickTerm's standalone Pi Coding Agent extension file. Files without this
+    /// header are treated as user-authored and never overwritten.
+    static let piExtensionHeader = "// quickterm-pi-extension v1"
+
+    /// Escape a string as a double-quoted JS/TS string literal without escaping `/`.
+    static func jsStringLiteral(_ raw: String) -> String {
+        var out = "\""
+        for ch in raw {
+            switch ch {
+            case "\\": out += "\\\\"
+            case "\"": out += "\\\""
+            case "\n": out += "\\n"
+            case "\r": out += "\\r"
+            case "\t": out += "\\t"
+            default: out.append(ch)
+            }
+        }
+        out += "\""
+        return out
+    }
+
+    /// Deterministic standalone Pi extension that reports the persisted TUI `session_id` to
+    /// QuickTerm's hook script without affecting live OSC 7501 status reporting.
+    static func piExtensionSource(command: String) -> String {
+        let parsed = HookScript.parseCommand(command)
+        let scriptPath = parsed?.scriptPath ?? command
+        let agentID = parsed?.agent ?? "pi"
+        return """
+        \(piExtensionHeader)
+        // Installed by QuickTerm. Reports the active TUI session id to the QuickTerm pane it runs in.
+        // @ts-nocheck
+
+        import { spawn } from "node:child_process";
+        import { existsSync } from "node:fs";
+
+        const SCRIPT_PATH = \(jsStringLiteral(scriptPath));
+        const AGENT_ID = \(jsStringLiteral(agentID));
+
+        function hasQuickTermEnv(): boolean {
+          return Boolean(
+            process.env.QUICKTERM_SOCKET &&
+            process.env.QUICKTERM_PANE &&
+            process.env.QUICKTERM_PANE_TOKEN,
+          );
+        }
+
+        function sendEvent(payload: Record<string, string>): void {
+          try {
+            const child = spawn("/bin/sh", [SCRIPT_PATH, AGENT_ID], {
+              stdio: ["pipe", "ignore", "ignore"],
+            });
+            child.on("error", () => {});
+            child.stdin?.on("error", () => {});
+            child.stdin?.end(JSON.stringify(payload));
+            child.unref();
+          } catch {
+            // Never disrupt a turn in pi.
+          }
+        }
+
+        export default function (pi) {
+          if (!hasQuickTermEnv()) return;
+
+          let rootSession = false;
+          let lastReportedSessionId: string | undefined;
+
+          function syncSession(ctx: any, clearWhenUnpersisted: boolean): void {
+            if (!rootSession) return;
+            try {
+              const persisted = ctx?.sessionManager?.isPersisted?.() !== false;
+              const file = ctx?.sessionManager?.getSessionFile?.();
+              const hasFile = persisted && typeof file === "string" && file.length > 0 && existsSync(file);
+              if (!hasFile) {
+                if (clearWhenUnpersisted && lastReportedSessionId !== undefined) {
+                  lastReportedSessionId = undefined;
+                  sendEvent({ hook_event_name: "session_start", status: "clear" });
+                }
+                return;
+              }
+              const id = ctx?.sessionManager?.getSessionId?.();
+              if (typeof id !== "string" || id.length === 0 || id === lastReportedSessionId) return;
+              lastReportedSessionId = id;
+              sendEvent({ hook_event_name: "session_start", session_id: id });
+            } catch {
+              // Never disrupt a turn in pi.
+            }
+          }
+
+          pi.on("session_start", (_event, ctx) => {
+            if (ctx?.mode !== "tui") return;
+            rootSession = true;
+            syncSession(ctx, true);
+          });
+
+          pi.on("message_start", (_event, ctx) => {
+            syncSession(ctx, false);
+          });
+
+          pi.on("agent_settled", (_event, ctx) => {
+            syncSession(ctx, false);
+          });
+        }
+
+        """
+    }
+
     // MARK: Reading
 
     /// The file's top-level object, or nil when the file does not exist yet.
@@ -36,6 +142,15 @@ struct HookConfigEditor {
         // rather than as corruption, because refusing it would leave the user with no way forward
         // except deleting a file they can see is empty.
         if data.isEmpty { return [:] }
+        if shape.layout == .piExtension {
+            guard let text = String(data: data, encoding: .utf8),
+                  text.hasPrefix(Self.piExtensionHeader) else {
+                throw ControlErrorBody(
+                    .badRequest, "\(url.path) was not written by QuickTerm, so QuickTerm will not edit it",
+                    hint: "Fix or move the file and run quickterm hooks install again — nothing was written.")
+            }
+            return HookScript.isOurs(command: text) ? ["events": ["session_start"], "text": text] : [:]
+        }
         guard let parsed = try? JSONSerialization.jsonObject(with: data),
               let object = parsed as? [String: Any] else {
             throw ControlErrorBody(
@@ -57,7 +172,13 @@ struct HookConfigEditor {
                     .badRequest, "\(url.path) has a \(blockName) value that is not an object, so QuickTerm will not edit it",
                     hint: "Fix or move the file and run quickterm hooks install again — nothing was written.")
             }
-        case .grouped:
+        case .eventList, .grouped:
+            if let hooks = object["hooks"], !(hooks is [String: Any]) {
+                throw ControlErrorBody(
+                    .badRequest, "\(url.path) has a hooks value that is not an object, so QuickTerm will not edit it",
+                    hint: "Fix or move the file and run quickterm hooks install again — nothing was written.")
+            }
+        case .piExtension:
             break
         }
         return object
@@ -82,6 +203,11 @@ struct HookConfigEditor {
                 }
             }
             return out
+        case .eventList:
+            for (event, value) in root["hooks"] as? [String: Any] ?? [:] {
+                if (value as? [Any] ?? []).contains(where: Self.isOurs) { out.insert(event) }
+            }
+            return out
         case .grouped:
             for (event, value) in root["hooks"] as? [String: Any] ?? [:] {
                 for group in value as? [Any] ?? [] {
@@ -90,6 +216,8 @@ struct HookConfigEditor {
                 }
             }
             return out
+        case .piExtension:
+            return Set(root["events"] as? [String] ?? [])
         }
     }
 
@@ -119,6 +247,10 @@ struct HookConfigEditor {
             return installingFlat(events: events, into: root)
         case .namedBlock(let blockName):
             return installingNamedBlock(blockName: blockName, events: events, into: root)
+        case .eventList:
+            return installingEventList(events: events, into: root)
+        case .piExtension:
+            return ["events": events, "text": Self.piExtensionSource(command: command)]
         case .grouped:
             break
         }
@@ -276,6 +408,66 @@ struct HookConfigEditor {
         return root
     }
 
+    /// The event-list form of `installing` (Cursor CLI's `~/.cursor/hooks.json`).
+    ///
+    /// Each key under `hooks` holds a flat array of command entries (`hooks.<Event> -> [entry]`).
+    /// For wanted events, the first of our entries is replaced in place and any duplicate of ours
+    /// is dropped while all third-party entries keep their exact order; missing wanted events get
+    /// our entry appended. Events outside the tier lose ours, dropping the event key if nothing
+    /// remains. A top-level numeric `version` is written only when absent.
+    private func installingEventList(events: [String], into root: [String: Any]) -> [String: Any] {
+        var root = root
+        var hooks = root["hooks"] as? [String: Any] ?? [:]
+        let wanted = Set(events)
+        let fresh = shape.entry(command: command)
+
+        for (event, value) in hooks {
+            guard let items = value as? [Any] else { continue }
+            if wanted.contains(event) {
+                hooks[event] = Self.replacingEventList(items, with: fresh)
+            } else {
+                let left = items.filter { !Self.isOurs($0) }
+                if left.isEmpty {
+                    hooks.removeValue(forKey: event)
+                } else {
+                    hooks[event] = left
+                }
+            }
+        }
+        for event in events {
+            var items = hooks[event] as? [Any] ?? []
+            if !items.contains(where: Self.isOurs) {
+                items.append(fresh)
+            }
+            hooks[event] = items
+        }
+        if hooks.isEmpty {
+            root.removeValue(forKey: "hooks")
+        } else {
+            root["hooks"] = hooks
+        }
+        if root["version"] == nil, let version = shape.numericVersion {
+            root["version"] = version
+        }
+        return root
+    }
+
+    private static func replacingEventList(_ items: [Any], with fresh: [String: Any]) -> [Any] {
+        var out: [Any] = []
+        var replaced = false
+        for item in items {
+            guard isOurs(item) else {
+                out.append(item)
+                continue
+            }
+            if !replaced {
+                out.append(fresh)
+                replaced = true
+            }
+        }
+        return out
+    }
+
     /// Ours removed from every event; the user's own entries, groups and events untouched.
     func uninstalling(from root: [String: Any]) -> [String: Any] {
         switch shape.layout {
@@ -298,6 +490,24 @@ struct HookConfigEditor {
                 }
             }
             return root
+        case .eventList:
+            var root = root
+            guard var hooks = root["hooks"] as? [String: Any] else { return root }
+            for (event, value) in hooks {
+                guard let items = value as? [Any] else { continue }
+                let left = items.filter { !Self.isOurs($0) }
+                if left.isEmpty {
+                    hooks.removeValue(forKey: event)
+                } else {
+                    hooks[event] = left
+                }
+            }
+            if hooks.isEmpty {
+                root.removeValue(forKey: "hooks")
+            } else {
+                root["hooks"] = hooks
+            }
+            return root
         case .grouped:
             var root = root
             guard var hooks = root["hooks"] as? [String: Any] else { return root }
@@ -316,6 +526,8 @@ struct HookConfigEditor {
                 root["hooks"] = hooks
             }
             return root
+        case .piExtension:
+            return [:]
         }
     }
 
@@ -440,14 +652,23 @@ struct HookConfigEditor {
         return out
     }
 
-    /// After `uninstalling`, should the file go rather than be written back? Only for the flat
-    /// layout, whose file is a standalone one QuickTerm created (kiro-cli's
-    /// `~/.kiro/hooks/quickterm-agent-state.json`), and only when it holds nothing at all any more:
-    /// no hook entry and no top-level key besides `version`. A file that still holds anything
-    /// that is not ours is written back instead, never deleted.
+    /// After `uninstalling`, should the file go rather than be written back? Only for standalone
+    /// files QuickTerm creates in a `hooks/` directory (kiro-cli's
+    /// `~/.kiro/hooks/quickterm-agent-state.json` and Grok's
+    /// `~/.grok/hooks/quickterm-agent-state.json`), and only when the file holds nothing at all
+    /// any more: no hook entry and no top-level key besides `version` and `hooks`. A file that
+    /// still holds anything that is not ours is written back instead, never deleted.
     func isLeftEmpty(_ root: [String: Any]) -> Bool {
-        guard shape.layout == .flat else { return false }
-        guard (root["hooks"] as? [Any] ?? []).isEmpty else { return false }
+        guard shape.standalone else { return false }
+        if let hooks = root["hooks"] {
+            if let list = hooks as? [Any] {
+                guard list.isEmpty else { return false }
+            } else if let dict = hooks as? [String: Any] {
+                guard dict.isEmpty else { return false }
+            } else {
+                return false
+            }
+        }
         return Set(root.keys).isSubset(of: ["version", "hooks"])
     }
 
@@ -467,6 +688,15 @@ struct HookConfigEditor {
     }
 
     // MARK: Writing
+
+    /// Serialize `root` in this editor's file format (UTF-8 TypeScript for `.piExtension`,
+    /// pretty-printed JSON for all other shapes).
+    func serialize(_ root: [String: Any]) throws -> Data {
+        if shape.layout == .piExtension {
+            return Data(((root["text"] as? String) ?? "").utf8)
+        }
+        return try Self.serialize(root)
+    }
 
     static func serialize(_ root: [String: Any]) throws -> Data {
         var data = try JSONSerialization.data(withJSONObject: root, options: writeOptions)

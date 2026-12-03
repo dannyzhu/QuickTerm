@@ -48,7 +48,7 @@ final class HookInstallerTests: XCTestCase {
     /// for both tiers. The comparison is against a document built here from the plan's table, so a
     /// change to the entry shape has to be made in two places on purpose.
     func testInstallWritesExactlyTheEventsOfTheTierForEveryShape() throws {
-        for id in ["antigravity", "claude-code", "codex", "gemini", "kiro-cli"] {
+        for id in ["antigravity", "claude-code", "codex", "cursor", "gemini", "grok", "kiro-cli", "pi"] {
             for tier in ["lifecycle", "tools"] {
                 let directory = try scratch("\(id)-\(tier)")
                 AgentRegistry.shared.settings.hookDetail = tier
@@ -460,6 +460,221 @@ final class HookInstallerTests: XCTestCase {
         XCTAssertTrue(plan.changed)
     }
 
+    // MARK: cursor: flat event list in ~/.cursor/hooks.json
+
+    /// Cursor CLI keeps `{"version": 1, "hooks": {"<event>": [{"type": "command", ...}]}}`.
+    /// Install, tier switch (`lifecycle` <-> `tools`), and uninstall preserve third-party entries
+    /// in the same event array, unrelated events, and the integer `version: 1`.
+    func testCursorEventListInstallTierSwitchAndUninstallPreservesUserEntriesAndVersion() throws {
+        let directory = try scratch("cursor-preserve")
+        let path = configPath("cursor", in: directory)
+        assertUnderRoot(path)
+        XCTAssertEqual((path as NSString).lastPathComponent, "hooks.json")
+
+        let original: [String: Any] = [
+            "version": 1,
+            "extra": true,
+            "hooks": [
+                "stop": [["type": "command", "command": "/usr/local/bin/mine.sh", "timeout": 9]],
+                "preToolUse": [["type": "command", "command": "/usr/local/bin/audit.sh"]],
+                "afterFileEdit": [["type": "command", "command": "echo edited"]],
+            ],
+        ]
+        try JSONSerialization.data(withJSONObject: original).write(to: URL(fileURLWithPath: path))
+
+        let installChange = try HookInstaller.install(id: "cursor", configDir: directory)
+        XCTAssertEqual(installChange.from, "absent")
+        XCTAssertEqual(installChange.to, "lifecycle")
+        XCTAssertTrue(installChange.changed)
+
+        let expectedCommand = try HookInstaller.commandString(agent: "cursor", configDir: directory)
+        var now = try XCTUnwrap(try editor(id: "cursor", in: directory).read())
+        XCTAssertEqual(now["version"] as? Int, 1)
+        XCTAssertEqual(now["extra"] as? Bool, true)
+        var hooks = try XCTUnwrap(now["hooks"] as? [String: Any])
+        let stopEntries = try XCTUnwrap(hooks["stop"] as? [[String: Any]])
+        XCTAssertEqual(stopEntries.count, 2)
+        XCTAssertEqual(stopEntries[0]["command"] as? String, "/usr/local/bin/mine.sh")
+        XCTAssertEqual(stopEntries[1]["type"] as? String, "command")
+        XCTAssertEqual(stopEntries[1]["command"] as? String, expectedCommand)
+        XCTAssertEqual(stopEntries[1]["timeout"] as? Int, 5)
+        XCTAssertNil(stopEntries[1]["async"])
+        XCTAssertNil(stopEntries[1]["name"])
+        let preToolLifecycle = try XCTUnwrap(hooks["preToolUse"] as? [[String: Any]])
+        XCTAssertEqual(preToolLifecycle.compactMap { $0["command"] as? String }, ["/usr/local/bin/audit.sh"])
+        let afterEdit = try XCTUnwrap(hooks["afterFileEdit"] as? [[String: Any]])
+        XCTAssertEqual(afterEdit.compactMap { $0["command"] as? String }, ["echo edited"])
+
+        var status = HookInstaller.status(id: "cursor", configDir: directory)
+        XCTAssertTrue(status.installed)
+        XCTAssertEqual(status.detail, "lifecycle")
+        XCTAssertEqual(status.entries, ["workspaceOpen", "sessionStart", "beforeSubmitPrompt", "stop", "sessionEnd"])
+
+        // Switching to `tools` appends ours to `preToolUse` without disturbing third-party entries.
+        AgentRegistry.shared.settings.hookDetail = "tools"
+        let upgrade = try HookInstaller.install(id: "cursor", configDir: directory)
+        XCTAssertEqual(upgrade.from, "lifecycle")
+        XCTAssertEqual(upgrade.to, "tools")
+        XCTAssertTrue(upgrade.changed)
+        XCTAssertFalse(try HookInstaller.install(id: "cursor", configDir: directory).changed)
+
+        now = try XCTUnwrap(try editor(id: "cursor", in: directory).read())
+        hooks = try XCTUnwrap(now["hooks"] as? [String: Any])
+        let preToolUpgraded = try XCTUnwrap(hooks["preToolUse"] as? [[String: Any]])
+        XCTAssertEqual(preToolUpgraded.compactMap { $0["command"] as? String },
+                       ["/usr/local/bin/audit.sh", expectedCommand])
+        status = HookInstaller.status(id: "cursor", configDir: directory)
+        XCTAssertEqual(status.detail, "tools")
+        XCTAssertEqual(status.entries, [
+            "workspaceOpen", "sessionStart", "beforeSubmitPrompt", "stop", "sessionEnd",
+            "preToolUse", "postToolUse", "postToolUseFailure",
+        ])
+
+        // Switching back down to `lifecycle` removes ours from tool events and keeps third-party ones.
+        AgentRegistry.shared.settings.hookDetail = "lifecycle"
+        let downgrade = try HookInstaller.install(id: "cursor", configDir: directory)
+        XCTAssertEqual(downgrade.from, "tools")
+        XCTAssertEqual(downgrade.to, "lifecycle")
+        now = try XCTUnwrap(try editor(id: "cursor", in: directory).read())
+        hooks = try XCTUnwrap(now["hooks"] as? [String: Any])
+        XCTAssertEqual((hooks["preToolUse"] as? [[String: Any]])?.compactMap { $0["command"] as? String },
+                       ["/usr/local/bin/audit.sh"])
+        XCTAssertNil(hooks["postToolUse"])
+        XCTAssertNil(hooks["postToolUseFailure"])
+
+        // Uninstall removes only ours; third-party entries, extra keys, and integer version survive.
+        let removal = try HookInstaller.uninstall(id: "cursor", configDir: directory)
+        XCTAssertEqual(removal.from, "lifecycle")
+        XCTAssertEqual(removal.to, "absent")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        now = try XCTUnwrap(try editor(id: "cursor", in: directory).read())
+        XCTAssertEqual(now["version"] as? Int, 1)
+        XCTAssertEqual(now["extra"] as? Bool, true)
+        hooks = try XCTUnwrap(now["hooks"] as? [String: Any])
+        XCTAssertEqual((hooks["stop"] as? [[String: Any]])?.compactMap { $0["command"] as? String },
+                       ["/usr/local/bin/mine.sh"])
+        XCTAssertEqual((hooks["preToolUse"] as? [[String: Any]])?.compactMap { $0["command"] as? String },
+                       ["/usr/local/bin/audit.sh"])
+        XCTAssertEqual((hooks["afterFileEdit"] as? [[String: Any]])?.compactMap { $0["command"] as? String },
+                       ["echo edited"])
+        XCTAssertNil(hooks["workspaceOpen"])
+        XCTAssertNil(hooks["sessionStart"])
+        XCTAssertNil(hooks["beforeSubmitPrompt"])
+        XCTAssertNil(hooks["sessionEnd"])
+        XCTAssertFalse(HookInstaller.status(id: "cursor", configDir: directory).installed)
+
+        // Fresh install writes integer `version: 1`; uninstall drops empty `hooks` and keeps the file.
+        let freshDir = try scratch("cursor-fresh")
+        let freshPath = configPath("cursor", in: freshDir)
+        _ = try HookInstaller.install(id: "cursor", configDir: freshDir)
+        let fresh = try XCTUnwrap(try editor(id: "cursor", in: freshDir).read())
+        XCTAssertEqual(fresh["version"] as? Int, 1)
+        _ = try HookInstaller.uninstall(id: "cursor", configDir: freshDir)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: freshPath))
+        let afterFreshUninstall = try XCTUnwrap(try editor(id: "cursor", in: freshDir).read())
+        XCTAssertEqual(afterFreshUninstall["version"] as? Int, 1)
+        XCTAssertNil(afterFreshUninstall["hooks"])
+    }
+
+    func testCursorRefusesNonObjectHooksValue() throws {
+        let directory = try scratch("cursor-bad-hooks")
+        let path = configPath("cursor", in: directory)
+        assertUnderRoot(path)
+        let raw = #"{"version":1,"hooks":[]}"#
+        try Data(raw.utf8).write(to: URL(fileURLWithPath: path))
+
+        XCTAssertThrowsError(try HookInstaller.install(id: "cursor", configDir: directory)) { error in
+            XCTAssertEqual((error as? ControlErrorBody)?.code, ControlErrorCode.badRequest.rawValue)
+        }
+        XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), raw)
+        let status = HookInstaller.status(id: "cursor", configDir: directory)
+        XCTAssertFalse(status.installed)
+        XCTAssertNotNil(status.issue)
+    }
+
+    // MARK: grok: standalone grouped hook file in ~/.grok/hooks/
+
+    /// Grok uses a standalone grouped hook file `~/.grok/hooks/quickterm-agent-state.json` with
+    /// `SessionStart` and `UserPromptSubmit` (no `async` key). Uninstall deletes the file when it
+    /// held nothing else, and keeps it when any third-party key or entry remains.
+    func testGrokStandaloneInstallAndUninstallDeletesOnlyWhenEmpty() throws {
+        let directory = root.appendingPathComponent("grok-fresh/hooks").path   // does not exist yet
+        AgentRegistry.shared.settings.hookDetail = "tools"
+        let change = try HookInstaller.install(id: "grok", configDir: directory)
+        XCTAssertEqual(change.from, "absent")
+        XCTAssertEqual(change.to, "lifecycle", "grok declares no tools-tier events")
+        XCTAssertTrue(change.changed)
+
+        let path = configPath("grok", in: directory)
+        assertUnderRoot(path)
+        XCTAssertEqual((path as NSString).lastPathComponent, "quickterm-agent-state.json")
+
+        let data = try XCTUnwrap(FileManager.default.contents(atPath: path))
+        let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(Set(object.keys), ["hooks"])
+        let hooks = try XCTUnwrap(object["hooks"] as? [String: Any])
+        XCTAssertEqual(Set(hooks.keys), ["SessionStart", "UserPromptSubmit"])
+        let expectedCommand = try HookInstaller.commandString(agent: "grok", configDir: directory)
+        for event in ["SessionStart", "UserPromptSubmit"] {
+            let groups = try XCTUnwrap(hooks[event] as? [[String: Any]])
+            XCTAssertEqual(groups.count, 1)
+            let entries = try XCTUnwrap(groups[0]["hooks"] as? [[String: Any]])
+            XCTAssertEqual(entries.count, 1)
+            XCTAssertEqual(entries[0]["type"] as? String, "command")
+            XCTAssertEqual(entries[0]["command"] as? String, expectedCommand)
+            XCTAssertEqual(entries[0]["timeout"] as? Int, 5)
+            XCTAssertNil(entries[0]["async"], "grok entries must not include async")
+            XCTAssertNil(entries[0]["name"])
+        }
+
+        // Idempotent even when hook-detail is "tools".
+        let planned = try HookInstaller.plan(id: "grok", configDir: directory)
+        XCTAssertFalse(planned.changed)
+        XCTAssertEqual(planned.from, "lifecycle")
+        XCTAssertEqual(planned.to, "lifecycle")
+        XCTAssertFalse(try HookInstaller.install(id: "grok", configDir: directory).changed)
+
+        // Sibling hook files in ~/.grok/hooks/ are never touched; our file is deleted on uninstall.
+        let theirs = (directory as NSString).appendingPathComponent("my-grok-hooks.json")
+        let theirText = #"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo hi"}]}]}}"#
+        try Data(theirText.utf8).write(to: URL(fileURLWithPath: theirs))
+
+        let removal = try HookInstaller.uninstall(id: "grok", configDir: directory)
+        XCTAssertEqual(removal.from, "lifecycle")
+        XCTAssertEqual(removal.to, "absent")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path),
+                       "standalone grok file holding only our entries must be deleted on uninstall")
+        XCTAssertEqual(try String(contentsOfFile: theirs, encoding: .utf8), theirText)
+        XCTAssertFalse(try HookInstaller.uninstall(id: "grok", configDir: directory).changed)
+
+        // Third-party hook entry in our file: kept on uninstall, file is NOT deleted.
+        let withThirdPartyHook: [String: Any] = [
+            "hooks": [
+                "Stop": [["hooks": [["type": "command", "command": "/usr/local/bin/mine.sh", "timeout": 9]]]],
+            ],
+        ]
+        try JSONSerialization.data(withJSONObject: withThirdPartyHook).write(to: URL(fileURLWithPath: path))
+        _ = try HookInstaller.install(id: "grok", configDir: directory)
+        _ = try HookInstaller.uninstall(id: "grok", configDir: directory)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path),
+                      "standalone grok file with third-party hooks must not be deleted")
+        let keptHooks = try XCTUnwrap(try editor(id: "grok", in: directory).read())
+        XCTAssertEqual(commands(in: keptHooks, event: "Stop"), ["/usr/local/bin/mine.sh"])
+        XCTAssertTrue(commands(in: keptHooks, event: "SessionStart").isEmpty)
+        XCTAssertTrue(commands(in: keptHooks, event: "UserPromptSubmit").isEmpty)
+
+        // Third-party top-level key in our file: kept on uninstall, file is NOT deleted.
+        let withExtraKey: [String: Any] = ["description": "kept"]
+        try JSONSerialization.data(withJSONObject: withExtraKey).write(to: URL(fileURLWithPath: path))
+        _ = try HookInstaller.install(id: "grok", configDir: directory)
+        _ = try HookInstaller.uninstall(id: "grok", configDir: directory)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path),
+                      "standalone grok file with extra top-level keys must not be deleted")
+        let keptExtra = try XCTUnwrap(try editor(id: "grok", in: directory).read())
+        XCTAssertEqual(keptExtra["description"] as? String, "kept")
+        XCTAssertNil(keptExtra["hooks"])
+    }
+
     // MARK: Refusals
 
     func testAConfigFileThatIsNotAnObjectIsRefusedAndLeftAlone() throws {
@@ -731,6 +946,50 @@ final class HookInstallerTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: HookInstaller.scriptPath()))
     }
 
+    /// Pi's standalone TypeScript extension (`~/.pi/agent/extensions/quickterm-agent-state.ts`)
+    /// reports the persisted TUI session id, installs idempotently, deletes cleanly on uninstall,
+    /// and refuses to overwrite a user-authored file that lacks QuickTerm's header.
+    func testPiInstallWritesAndRemovesStandaloneExtensionAndRefusesForeignFile() throws {
+        let directory = root.appendingPathComponent("pi-fresh/extensions").path
+        let first = try HookInstaller.install(id: "pi", configDir: directory)
+        XCTAssertEqual(first.from, "absent")
+        XCTAssertEqual(first.to, "lifecycle")
+        XCTAssertTrue(first.changed)
+
+        let path = configPath("pi", in: directory)
+        assertUnderRoot(path)
+        XCTAssertEqual((path as NSString).lastPathComponent, "quickterm-agent-state.ts")
+        let source = try String(contentsOfFile: path, encoding: .utf8)
+        XCTAssertTrue(source.hasPrefix(HookConfigEditor.piExtensionHeader))
+        XCTAssertTrue(source.contains("const SCRIPT_PATH = \(HookConfigEditor.jsStringLiteral(HookInstaller.scriptPath()));"))
+        XCTAssertTrue(source.contains("session_start"))
+        XCTAssertTrue(source.contains("message_start"))
+        XCTAssertTrue(source.contains("agent_settled"))
+        XCTAssertTrue(source.contains(#"status: "clear""#))
+
+        let status = HookInstaller.status(id: "pi", configDir: directory)
+        XCTAssertTrue(status.installed)
+        XCTAssertEqual(status.detail, "lifecycle")
+        XCTAssertEqual(status.entries, ["session_start"])
+
+        let second = try HookInstaller.install(id: "pi", configDir: directory)
+        XCTAssertFalse(second.changed)
+
+        let removed = try HookInstaller.uninstall(id: "pi", configDir: directory)
+        XCTAssertEqual(removed.from, "lifecycle")
+        XCTAssertEqual(removed.to, "absent")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path),
+                       "uninstalling our standalone pi extension deletes the file")
+
+        let foreign = "// custom user extension\nexport default function () {}\n"
+        try foreign.write(toFile: path, atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try HookInstaller.install(id: "pi", configDir: directory)) { error in
+            XCTAssertEqual((error as? ControlErrorBody)?.code, ControlErrorCode.badRequest.rawValue)
+        }
+        XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), foreign,
+                       "a foreign file without QuickTerm's header must never be overwritten")
+    }
+
     // MARK: Helpers
 
     /// A registry of its own, so the shared one's statuses are not disturbed, but pointed at the
@@ -818,6 +1077,16 @@ final class HookInstallerTests: XCTestCase {
                 }
             }
             return try HookConfigEditor.serialize([blockName: block])
+        case .eventList:
+            var entry: [String: Any] = ["type": "command", "command": command,
+                                        "timeout": shape.timeout]
+            if shape.isAsync { entry["async"] = true }
+            if let name = shape.entryName { entry["name"] = name }
+            var hooks: [String: Any] = [:]
+            for event in events { hooks[event] = [entry] }
+            var root: [String: Any] = ["hooks": hooks]
+            if let version = shape.numericVersion { root["version"] = version }
+            return try HookConfigEditor.serialize(root)
         case .grouped:
             var entry: [String: Any] = ["type": "command", "command": command,
                                         "timeout": shape.timeout]
@@ -826,6 +1095,8 @@ final class HookInstallerTests: XCTestCase {
             var hooks: [String: Any] = [:]
             for event in events { hooks[event] = [["hooks": [entry]] as [String: Any]] }
             return try HookConfigEditor.serialize(["hooks": hooks])
+        case .piExtension:
+            return Data(HookConfigEditor.piExtensionSource(command: command).utf8)
         }
     }
 
@@ -949,12 +1220,18 @@ final class ControlHooksCommandTests: XCTestCase {
             prompts.append(request)
             reply(.allow)
         }
-        let reply = try install("all")
+        // Omit `config-dir` so each agent writes to its own path under `HookInstaller.homeOverride`
+        // (`grok` and `kiro-cli` both name their standalone file `quickterm-agent-state.json` under
+        // different home subdirectories with incompatible `hooks` JSON shapes).
+        let reply = try harness.run("hooks.install", args: ["agent": .string("all")])
         reply.assertOK()
         XCTAssertEqual(prompts.count, 1)
         XCTAssertEqual(prompts.first?.scope, "hooks.install:all")
         for id in HookInstaller.installableIDs {
-            XCTAssertTrue(HookInstaller.status(id: id, configDir: scratch).installed, id)
+            let status = HookInstaller.status(id: id)
+            XCTAssertTrue(status.configPath?.hasPrefix(root.path + "/") == true,
+                          "\(id) wrote outside temp root: \(status.configPath ?? "nil")")
+            XCTAssertTrue(status.installed, id)
         }
         // And the diff names every one of them.
         let changes = try harness.mutation(reply)["changes"]?.arrayValue ?? []
@@ -1013,15 +1290,22 @@ final class ControlHooksCommandTests: XCTestCase {
         let agents = try XCTUnwrap(data["agents"]?.arrayValue)
         // `hooks status` lists every loaded rule, installer or not (ControlHooksCommands).
         XCTAssertEqual(agents.compactMap { $0.objectValue?["id"]?.stringValue },
-                       ["antigravity", "claude-code", "codex", "gemini", "kiro-cli"])
+                       ["antigravity", "claude-code", "codex", "cursor", "gemini", "grok", "kiro-cli", "omp", "pi"])
         let claude = try XCTUnwrap(agents.first { $0.objectValue?["id"]?.stringValue == "claude-code" }?.objectValue)
         XCTAssertEqual(claude["installed"]?.boolValue, true)
         XCTAssertEqual(claude["detail"]?.stringValue, "lifecycle")
         XCTAssertEqual(claude["configPath"]?.stringValue, settingsPath("claude-code"))
-        let antigravity = try XCTUnwrap(agents.first { $0.objectValue?["id"]?.stringValue == "antigravity" }?.objectValue)
-        XCTAssertEqual(antigravity["installed"]?.boolValue, false)
-        XCTAssertNil(antigravity["issue"])
-        XCTAssertEqual(antigravity["configPath"]?.stringValue, settingsPath("antigravity"))
+        for id in ["antigravity", "cursor", "grok", "pi"] {
+            let entry = try XCTUnwrap(agents.first { $0.objectValue?["id"]?.stringValue == id }?.objectValue)
+            XCTAssertEqual(entry["installed"]?.boolValue, false, id)
+            XCTAssertNil(entry["issue"], id)
+            XCTAssertEqual(entry["configPath"]?.stringValue, settingsPath(id), id)
+        }
+        for id in ["omp"] {
+            let entry = try XCTUnwrap(agents.first { $0.objectValue?["id"]?.stringValue == id }?.objectValue)
+            XCTAssertEqual(entry["installed"]?.boolValue, false, id)
+            XCTAssertEqual(entry["issue"]?.stringValue, "this rule file declares no installer", id)
+        }
 
         // One agent by name.
         let one = try harness.run("hooks.status", args: ["agent": .string("codex"),

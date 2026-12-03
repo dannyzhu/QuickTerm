@@ -148,12 +148,13 @@ struct AgentRules: Equatable {
         }
     }
 
-    /// Which JSON shape this agent's config file takes (plan §2.6). Claude Code, Codex and Gemini
-    /// differ in one entry key and one timeout unit; kiro-cli keeps a flat list in a standalone
-    /// file. All of it is data in `HookConfigShape`, which is why this is a value and not four
-    /// installers.
+    /// Which JSON shape this agent's config file takes (plan §2.6). Claude Code, Codex, Gemini
+    /// and Grok use matcher groups (`hooks.<Event> -> [{hooks: [...]}]`), Cursor CLI uses flat
+    /// per-event handler arrays (`hooks.<Event> -> [...]`), kiro-cli keeps a flat list in a
+    /// standalone file, and Antigravity keeps top-level named blocks. All of it is data in
+    /// `HookConfigShape`, which is why this is a value and not separate installers.
     enum Shape: String, Equatable {
-        case antigravity, claude, codex, gemini, kiro
+        case antigravity, claude, codex, cursor, gemini, grok, kiro, pi
     }
 
     /// What the installer writes, and where. Absent for a rule file describing an agent with no
@@ -350,7 +351,7 @@ struct AgentRules: Equatable {
         }
         guard let shape = Shape(rawValue: rawShape) else {
             throw AgentRulesError.invalid(key: "[install] shape",
-                                          reason: "\(rawShape) is not antigravity / claude / codex / gemini / kiro")
+                                          reason: "\(rawShape) is not antigravity / claude / codex / cursor / gemini / grok / kiro / pi")
         }
         guard let config = table.value("config")?.stringValue, !config.isEmpty else {
             throw AgentRulesError.missing(key: "[install] config")

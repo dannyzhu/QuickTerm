@@ -121,15 +121,74 @@ final class AgentEventPayloadTests: XCTestCase {
     func testEveryDeclaredPathResolves() throws {
         let payload = AgentEventPayload(
             hookEventName: "Notification", notificationType: "permission_prompt", sessionID: "s1",
-            toolName: "Bash", errorType: "api_error", message: "hello",
+            toolName: "Bash", errorType: "api_error", message: "hello", status: "completed",
             toolInput: ["command": "ls"], details: ["command": "npm test"])
         XCTAssertEqual(AgentEventPayload.scalarPaths.compactMap { payload.value($0) },
-                       ["Notification", "permission_prompt", "s1", "Bash", "api_error", "hello"])
+                       ["Notification", "permission_prompt", "s1", "Bash", "api_error", "hello", "completed"])
+        XCTAssertEqual(payload.value("status"), "completed")
+        XCTAssertEqual(try AgentFieldPath.parse("$.status", key: "[hooks.stop] field").value(in: payload),
+                       "completed")
         XCTAssertEqual(payload.value("tool_input", "command"), "ls")
         XCTAssertEqual(payload.value("details", "command"), "npm test")
         XCTAssertNil(payload.value("transcript_path"))
         XCTAssertNil(payload.value("tool_input", "content"))
         XCTAssertNil(payload.value("message", "text"), "a scalar field has no sub-keys")
+        XCTAssertNil(payload.value("status", "detail"), "a scalar field has no sub-keys")
+    }
+
+    /// Cursor and other agents send `status`, `conversation_id`, and `error_message`: each maps
+    /// onto the reduced whitelist and survives the server's second pass under the same clamps.
+    func testStatusConversationIDAndErrorMessageReduceAndReReduce() throws {
+        let raw = Data("""
+        {"hook_event_name":"stop",
+         "conversation_id":"conv-cursor-42",
+         "status":"completed",
+         "error_message":"Tool execution failed",
+         "transcript_path":"/Users/danny/.cursor/transcript.jsonl",
+         "cwd":"/Users/danny/secret-project"}
+        """.utf8)
+        let payload = try XCTUnwrap(AgentEventPayload.reduce(raw))
+        XCTAssertEqual(payload.hookEventName, "stop")
+        XCTAssertEqual(payload.sessionID, "conv-cursor-42")
+        XCTAssertEqual(payload.status, "completed")
+        XCTAssertEqual(payload.message, "Tool execution failed")
+        XCTAssertEqual(payload.value("status"), "completed")
+
+        let encoded = String(decoding: try ControlJSON.encoder.encode(payload), as: UTF8.self)
+        XCTAssertTrue(encoded.contains("\"status\":\"completed\""), encoded)
+        XCTAssertFalse(encoded.contains("conversation_id"))
+        XCTAssertFalse(encoded.contains("error_message"))
+        XCTAssertFalse(encoded.contains("transcript"))
+        XCTAssertFalse(encoded.contains("secret-project"))
+
+        // Primary field spellings take precedence over fallback aliases.
+        let both = Data("""
+        {"hook_event_name":"postToolUseFailure",
+         "session_id":"primary-session",
+         "conversation_id":"fallback-conv",
+         "message":"Primary message",
+         "error_message":"Fallback error"}
+        """.utf8)
+        let preferred = try XCTUnwrap(AgentEventPayload.reduce(both))
+        XCTAssertEqual(preferred.sessionID, "primary-session")
+        XCTAssertEqual(preferred.message, "Primary message")
+
+        // Server second pass preserves and clamps `status`.
+        let preserved = try XCTUnwrap(AgentEventPayload.reduce(payload))
+        XCTAssertEqual(preserved.status, "completed")
+
+        let noisy = AgentEventPayload(
+            hookEventName: "stop",
+            status: String(repeating: "s", count: 400))
+        let clamped = try XCTUnwrap(AgentEventPayload.reduce(noisy))
+        XCTAssertEqual(clamped.status?.count, AgentEventPayload.maxFieldLength)
+
+        let newlineStatus = AgentEventPayload(hookEventName: "stop", status: "error\nextra")
+        let cleaned = try XCTUnwrap(AgentEventPayload.reduce(newlineStatus))
+        XCTAssertFalse(try XCTUnwrap(cleaned.status).contains("\n"))
+
+        let blankStatus = AgentEventPayload(hookEventName: "stop", status: "   ")
+        XCTAssertNil(try XCTUnwrap(AgentEventPayload.reduce(blankStatus)).status)
     }
 
     /// Agents that emit camelCase protojson payloads (such as Antigravity) reduce onto the same
@@ -219,9 +278,9 @@ enum AgentPayloadFixtures {
             + kiroCLI.map { ("kiro-cli", $0) }
     }
 
-    /// The eight keys `AgentEventPayload` encodes — the whitelist, by its wire spelling.
+    /// The nine keys `AgentEventPayload` encodes — the whitelist, by its wire spelling.
     static let wireKeys: Set<String> = ["hook_event_name", "notification_type", "session_id",
-                                        "tool_name", "error_type", "message", "tool_input", "details"]
+                                        "tool_name", "error_type", "message", "status", "tool_input", "details"]
 
     /// The bundled copy first; the source tree only as a fallback for a checkout whose bundle was
     /// built before the fixtures existed.

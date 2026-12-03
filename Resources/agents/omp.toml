@@ -1,0 +1,11 @@
+# QuickTerm agent rules — Oh My Pi (`omp`).
+# OMP is a native binary (or versioned Tern symlink under `.../omp/versions/<v>`) and emits
+# native OSC 7501 program-status sequences (`app=omp`).
+id = "omp"
+name = "OMP"
+process = ["omp"]
+process-path = ["/omp/versions/"]
+
+[resume]
+session = ["omp", "--resume", "{session}"]
+latest  = ["omp", "--continue"]

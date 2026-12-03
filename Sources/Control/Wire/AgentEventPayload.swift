@@ -6,7 +6,7 @@ import Foundation
 /// whatever the agent felt like writing: Claude Code's `PreToolUse` carries the full `tool_input`
 /// of a `Write` (the entire file), a `transcript_path` pointing at the conversation, the `cwd`.
 /// None of that may cross into QuickTerm, and none of it may be reconstructed later — so the
-/// reduction is a **whitelist of eight fields**, applied twice: once by the CLI before the
+/// reduction is a **whitelist of nine fields**, applied twice: once by the CLI before the
 /// request is sent, and once again by the server on whatever it receives, so a hand-built
 /// `--event` cannot smuggle more than a real hook could.
 ///
@@ -28,6 +28,8 @@ struct AgentEventPayload: Codable, Equatable {
     var errorType: String?
     /// The agent's own sentence. Sensitive: it goes in a notice **body**, never in a title.
     var message: String?
+    /// Outcome status on completion hooks (for example Cursor's `completed` / `aborted` / `error`).
+    var status: String?
     /// The string-valued top level of the agent's `tool_input`, clamped (see `reduce`).
     var toolInput: [String: String]?
     /// The same treatment for Gemini's `details`.
@@ -40,6 +42,7 @@ struct AgentEventPayload: Codable, Equatable {
         case toolName = "tool_name"
         case errorType = "error_type"
         case message
+        case status
         case toolInput = "tool_input"
         case details
     }
@@ -55,6 +58,7 @@ struct AgentEventPayload: Codable, Equatable {
 
     init(hookEventName: String, notificationType: String? = nil, sessionID: String? = nil,
          toolName: String? = nil, errorType: String? = nil, message: String? = nil,
+         status: String? = nil,
          toolInput: [String: String]? = nil, details: [String: String]? = nil) {
         self.hookEventName = hookEventName
         self.notificationType = notificationType
@@ -62,6 +66,7 @@ struct AgentEventPayload: Codable, Equatable {
         self.toolName = toolName
         self.errorType = errorType
         self.message = message
+        self.status = status
         self.toolInput = toolInput
         self.details = details
     }
@@ -83,10 +88,11 @@ struct AgentEventPayload: Codable, Equatable {
         return AgentEventPayload(
             hookEventName: event,
             notificationType: clampOptional(object["notification_type"] ?? object["notificationType"]),
-            sessionID: clampOptional(object["session_id"] ?? object["conversationId"] ?? object["sessionId"]),
+            sessionID: clampOptional(object["session_id"] ?? object["conversationId"] ?? object["conversation_id"] ?? object["sessionId"]),
             toolName: clampOptional(object["tool_name"] ?? object["toolName"] ?? toolCall?["name"]),
             errorType: clampOptional(object["error_type"] ?? object["errorType"]),
-            message: clampOptional(object["message"]),
+            message: clampOptional(object["message"] ?? object["error_message"]),
+            status: clampOptional(object["status"]),
             toolInput: reduceObject(object["tool_input"] ?? toolCall?["args"]),
             details: reduceObject(object["details"]))
     }
@@ -103,6 +109,7 @@ struct AgentEventPayload: Codable, Equatable {
             toolName: clampText(payload.toolName),
             errorType: clampText(payload.errorType),
             message: clampText(payload.message),
+            status: clampText(payload.status),
             toolInput: payload.toolInput.flatMap { reduceObject($0) },
             details: payload.details.flatMap { reduceObject($0) })
     }
@@ -153,7 +160,7 @@ struct AgentEventPayload: Codable, Equatable {
     /// the fields themselves, so a field added to the whitelist and a field a rule file can read
     /// cannot drift apart.
     static let scalarPaths = ["hook_event_name", "notification_type", "session_id",
-                              "tool_name", "error_type", "message"]
+                              "tool_name", "error_type", "message", "status"]
     /// The two-segment roots (`$.tool_input.command`).
     static let objectPaths = ["tool_input", "details"]
 
@@ -175,6 +182,7 @@ struct AgentEventPayload: Codable, Equatable {
         case "tool_name": return toolName
         case "error_type": return errorType
         case "message": return message
+        case "status": return status
         default: return nil
         }
     }

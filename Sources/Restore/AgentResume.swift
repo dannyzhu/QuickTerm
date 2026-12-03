@@ -60,8 +60,9 @@ enum AgentResume {
 
     /// The records to keep, by pane.
     ///
-    /// - A pane is kept only when the scan found **that agent's** process in it (decision 13): a
-    ///   registry status can come from OSC text, or outlive its process.
+    /// - A pane is kept only when the scan found **that agent's** process in it, or `programRunning`
+    ///   proved the agent owns an active foreground-matched OSC 7501 record (decision 13): a
+    ///   registry status alone can come from OSC text, or outlive its process.
     /// - A session id that fails `isValidSessionID` is treated as no session id (decision 16).
     /// - Two panes with the same agent and session id: only the one whose status changed last
     ///   keeps it (decision 18). A tie has no "last", so neither does.
@@ -69,9 +70,11 @@ enum AgentResume {
     ///   the same agent running, since `latest` cannot tell two such panes apart (decision 17).
     ///   A pane with no saved directory has nowhere to resume and is dropped.
     static func records(statuses: [UUID: AgentStatus], running: [UUID: AgentPresence],
+                        programRunning: [UUID: Set<String>] = [:],
                         directories: [UUID: String]) -> [UUID: AgentResumeRecord] {
         func isRunning(_ agent: String, in pane: UUID) -> Bool {
             !(running[pane]?.byRule[agent]?.isEmpty ?? true)
+                || (programRunning[pane]?.contains(agent) ?? false)
         }
         func standardized(_ path: String) -> String { (path as NSString).standardizingPath }
 
@@ -93,9 +96,10 @@ enum AgentResume {
             guard rivals.allSatisfy({ $0.value.status.since < entry.status.since }) else { continue }
             out[pane] = AgentResumeRecord(agent: entry.status.agent, session: entry.session)
         }
+        let runningPanes = Set(running.keys).union(programRunning.keys)
         for (pane, status) in withoutSession {
             guard let directory = directories[pane].map(standardized) else { continue }
-            let sharing = running.keys.filter { other in
+            let sharing = runningPanes.filter { other in
                 other != pane && isRunning(status.agent, in: other)
                     && directories[other].map(standardized) == directory
             }
@@ -116,10 +120,23 @@ enum AgentResume {
         for pane in panes { pane.agentResumeRecord = nil }
         guard enabled, !panes.isEmpty, let result = scan() else { return }
         var directories: [UUID: String] = [:]
+        var programRunning: [UUID: Set<String>] = [:]
+        let activeRulesByID = Dictionary(
+            AgentRegistry.shared.activeRules.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
         for pane in panes {
             if let directory = pane.archivedWorkingDirectory { directories[pane.id] = directory }
+            guard !pane.processExited, let fg = pane.foregroundProcessGroup, fg > 0 else { continue }
+            for record in ProgramStatusStore.shared.records(pane: pane.id)
+            where record.foregroundGroup == fg {
+                if let owner = ProgramStatusMapper.owner(of: record.report, rules: activeRulesByID) {
+                    programRunning[pane.id, default: []].insert(owner)
+                }
+            }
         }
-        let found = records(statuses: statuses, running: result.byPane, directories: directories)
+        let found = records(statuses: statuses, running: result.byPane,
+                            programRunning: programRunning, directories: directories)
         for pane in panes { pane.agentResumeRecord = found[pane.id] }
     }
 }

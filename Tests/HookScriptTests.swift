@@ -163,9 +163,49 @@ final class HookScriptTests: XCTestCase {
                                               binary: "/Applications/QuickTerm.app/Contents/SharedSupport/quickterm"))
         XCTAssertEqual(try String(contentsOfFile: scriptPath, encoding: .utf8), v1)
 
-        // The matching copy upgrades v1 -> v2 in place, once.
+        // The matching copy upgrades v1 -> v3 in place, once.
         XCTAssertTrue(HookScript.healIfStale(path: scriptPath, binary: present))
         let upgraded = try String(contentsOfFile: scriptPath, encoding: .utf8)
+        XCTAssertTrue(HookScript.isCurrentVersion(in: upgraded))
+        XCTAssertEqual(HookScript.bakedBinary(in: upgraded), present)
+        XCTAssertTrue(HookScript.status(path: scriptPath).ok)
+        XCTAssertFalse(HookScript.healIfStale(path: scriptPath, binary: present))
+    }
+
+    func testV2ScriptIsRecognizedMarkedNotOKAndHealedInPlaceToV3() throws {
+        let present = try stub(exit: 0)
+        let v2 = """
+        #!/bin/sh
+        # quickterm-hook-script v2
+        QT_BIN='\(present)'
+        [ "${1:-}" = "antigravity" ] && printf '{}\\n'
+        [ -n "${QUICKTERM_SOCKET:-}" ] && [ -n "${QUICKTERM_PANE:-}" ] && [ -n "${QUICKTERM_PANE_TOKEN:-}" ] || exit 0
+        [ -x "$QT_BIN" ] || exit 0
+        "$QT_BIN" agent-event --agent "$1" </dev/stdin >/dev/null 2>&1
+        exit 0
+
+        """
+        try Data(v2.utf8).write(to: URL(fileURLWithPath: scriptPath))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptPath)
+
+        XCTAssertEqual(HookScript.bakedBinary(in: v2), present)
+        XCTAssertFalse(HookScript.isCurrentVersion(in: v2))
+
+        let status = HookScript.status(path: scriptPath)
+        XCTAssertTrue(status.exists)
+        XCTAssertEqual(status.bakedBinary, present)
+        XCTAssertTrue(status.bakedBinaryExists)
+        XCTAssertFalse(status.ok, "a v2 script must report ok == false so launch self-heal upgrades it to v3")
+
+        // A different build must not repoint a v2 script whose baked binary still exists.
+        XCTAssertFalse(HookScript.healIfStale(path: scriptPath,
+                                              binary: "/Applications/QuickTerm.app/Contents/SharedSupport/quickterm"))
+        XCTAssertEqual(try String(contentsOfFile: scriptPath, encoding: .utf8), v2)
+
+        // The matching copy upgrades v2 -> v3 in place, once.
+        XCTAssertTrue(HookScript.healIfStale(path: scriptPath, binary: present))
+        let upgraded = try String(contentsOfFile: scriptPath, encoding: .utf8)
+        XCTAssertTrue(upgraded.contains("# quickterm-hook-script v3"))
         XCTAssertTrue(HookScript.isCurrentVersion(in: upgraded))
         XCTAssertEqual(HookScript.bakedBinary(in: upgraded), present)
         XCTAssertTrue(HookScript.status(path: scriptPath).ok)
@@ -248,6 +288,103 @@ final class HookScriptTests: XCTestCase {
         let log = try String(contentsOf: stubLog, encoding: .utf8)
         XCTAssertTrue(log.contains("agent-event --agent antigravity"), log)
         XCTAssertTrue(log.contains("agent-event --agent claude-code"), log)
+    }
+
+    func testCursorEmitsEmptyJSONWhileGrokEmitsNothingWithAndWithoutQuickTerm() throws {
+        try HookScript.write(to: scriptPath, binary: try stub(exit: 0))
+
+        // Outside QuickTerm: cursor still outputs `{}\n` without spawning the CLI; grok outputs nothing.
+        let cursorOutside = try run(environment: [:], agent: "cursor")
+        XCTAssertEqual(cursorOutside.status, 0)
+        XCTAssertEqual(cursorOutside.stdout, "{}\n")
+        XCTAssertEqual(cursorOutside.stderr, "")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stubLog.path))
+
+        let grokOutside = try run(environment: [:], agent: "grok")
+        XCTAssertEqual(grokOutside.status, 0)
+        XCTAssertEqual(grokOutside.stdout, "")
+        XCTAssertEqual(grokOutside.stderr, "")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stubLog.path))
+
+        // Inside QuickTerm: cursor outputs `{}\n` and forwards stdin; grok outputs nothing and forwards stdin.
+        let cursorInside = try run(environment: paneEnvironment, agent: "cursor", stdin: #"{"hook_event_name":"stop"}"#)
+        XCTAssertEqual(cursorInside.status, 0)
+        XCTAssertEqual(cursorInside.stdout, "{}\n")
+        XCTAssertEqual(cursorInside.stderr, "")
+
+        let grokInside = try run(environment: paneEnvironment, agent: "grok", stdin: #"{"hook_event_name":"SessionStart"}"#)
+        XCTAssertEqual(grokInside.status, 0)
+        XCTAssertEqual(grokInside.stdout, "")
+        XCTAssertEqual(grokInside.stderr, "")
+
+        let log = try String(contentsOf: stubLog, encoding: .utf8)
+        XCTAssertTrue(log.contains("agent-event --agent cursor"), log)
+        XCTAssertTrue(log.contains("agent-event --agent grok"), log)
+    }
+
+    /// Grok loads third-party hook files (`~/.claude/settings.json`, `~/.cursor/hooks.json`) while
+    /// setting `GROK_HOOK_EVENT`. The script drops non-grok invocations before calling the CLI,
+    /// while still emitting `{}` for `cursor` and forwarding `grok` normally.
+    func testGrokHookEventDropsClaudeCodeAndCursorWhileAllowingGrok() throws {
+        try HookScript.write(to: scriptPath, binary: try stub(exit: 0))
+        var env = paneEnvironment
+        env["GROK_HOOK_EVENT"] = "SessionStart"
+
+        let claude = try run(environment: env, agent: "claude-code", stdin: #"{"hook_event_name":"SessionStart"}"#)
+        XCTAssertEqual(claude.status, 0)
+        XCTAssertEqual(claude.stdout, "")
+        XCTAssertEqual(claude.stderr, "")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stubLog.path),
+                       "GROK_HOOK_EVENT must drop claude-code hooks before invoking the CLI")
+
+        let cursor = try run(environment: env, agent: "cursor", stdin: #"{"hook_event_name":"sessionStart"}"#)
+        XCTAssertEqual(cursor.status, 0)
+        XCTAssertEqual(cursor.stdout, "{}\n")
+        XCTAssertEqual(cursor.stderr, "")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stubLog.path),
+                       "GROK_HOOK_EVENT must drop cursor hooks before invoking the CLI")
+
+        let grok = try run(environment: env, agent: "grok", stdin: #"{"hook_event_name":"SessionStart"}"#)
+        XCTAssertEqual(grok.status, 0)
+        XCTAssertEqual(grok.stdout, "")
+        XCTAssertEqual(grok.stderr, "")
+        let log = try String(contentsOf: stubLog, encoding: .utf8)
+        XCTAssertTrue(log.contains("agent-event --agent grok"), log)
+        XCTAssertFalse(log.contains("claude-code"), log)
+        XCTAssertFalse(log.contains("cursor"), log)
+    }
+
+    /// Cursor CLI loads `~/.claude/settings.json` with `CURSOR_VERSION` set. The script drops
+    /// `claude-code` while allowing `cursor`, and still allows `grok` when `GROK_HOOK_EVENT` is
+    /// also set (for example if Grok inherited `CURSOR_VERSION`).
+    func testCursorVersionDropsClaudeCodeAllowsCursorAndDoesNotBlockGrok() throws {
+        try HookScript.write(to: scriptPath, binary: try stub(exit: 0))
+        var env = paneEnvironment
+        env["CURSOR_VERSION"] = "2026.04.01"
+
+        let claude = try run(environment: env, agent: "claude-code", stdin: #"{"hook_event_name":"SessionStart"}"#)
+        XCTAssertEqual(claude.status, 0)
+        XCTAssertEqual(claude.stdout, "")
+        XCTAssertEqual(claude.stderr, "")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stubLog.path),
+                       "CURSOR_VERSION must drop claude-code hooks before invoking the CLI")
+
+        let cursor = try run(environment: env, agent: "cursor", stdin: #"{"hook_event_name":"sessionStart"}"#)
+        XCTAssertEqual(cursor.status, 0)
+        XCTAssertEqual(cursor.stdout, "{}\n")
+        XCTAssertEqual(cursor.stderr, "")
+        var log = try String(contentsOf: stubLog, encoding: .utf8)
+        XCTAssertTrue(log.contains("agent-event --agent cursor"), log)
+        XCTAssertFalse(log.contains("claude-code"), log)
+
+        // When GROK_HOOK_EVENT is also present alongside CURSOR_VERSION, grok must not be blocked.
+        env["GROK_HOOK_EVENT"] = "UserPromptSubmit"
+        let grok = try run(environment: env, agent: "grok", stdin: #"{"hook_event_name":"UserPromptSubmit"}"#)
+        XCTAssertEqual(grok.status, 0)
+        XCTAssertEqual(grok.stdout, "")
+        XCTAssertEqual(grok.stderr, "")
+        log = try String(contentsOf: stubLog, encoding: .utf8)
+        XCTAssertTrue(log.contains("agent-event --agent grok"), log)
     }
 
     // MARK: Helpers

@@ -313,8 +313,26 @@ enum ControlPaths {
         supportDirectory.appendingPathComponent("control.sock").path
     }
 
+    /// Canonicalize macOS root system symlinks (`/tmp` -> `/private/tmp`, `/var` -> `/private/var`)
+    /// without resolving any user-created symlinks deeper in the path.
+    static func canonicalizeSystemTempPrefix(_ path: String) -> String {
+        var trimmed = path
+        while trimmed.count > 1, trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        if trimmed == "/tmp" { return "/private/tmp" }
+        if trimmed.hasPrefix("/tmp/") { return "/private" + trimmed }
+        if trimmed == "/var" { return "/private/var" }
+        if trimmed.hasPrefix("/var/") { return "/private" + trimmed }
+        return path
+    }
+
     static var fallbackSocketPath: String {
-        (NSTemporaryDirectory() as NSString).appendingPathComponent("quickterm.sock")
+        let base = canonicalizeSystemTempPrefix(NSTemporaryDirectory())
+        if base == "/private/tmp" {
+            return "/private/tmp/quickterm-\(getuid())/quickterm.sock"
+        }
+        return (base as NSString).appendingPathComponent("quickterm.sock")
     }
 
     /// Whether the path fits in `sockaddr_un.sun_path` (including the terminating NUL).

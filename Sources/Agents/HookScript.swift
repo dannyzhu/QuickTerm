@@ -3,7 +3,7 @@ import OSLog
 
 /// **The one shell script every agent's hook entry runs** (plan §2.6).
 ///
-/// One script for all three agents, with the agent id passed as `$1`, because what an agent's
+/// One script for all agents, with the agent id passed as `$1`, because what an agent's
 /// config file holds must stay a single line that a human can read and delete. Everything the
 /// script decides, it decides from the environment QuickTerm injects into a pane:
 ///
@@ -32,14 +32,15 @@ enum HookScript {
     /// this a path of ours rather than a word that happens to appear in somebody's own command.
     static let marker = "/" + fileName
 
-    /// Written as the second line and read back by the launch self-heal. Bump it (v2, …) only
+    /// Written as the second line and read back by the launch self-heal. Bump it (v2, v3, …) only
     /// together with a rewrite rule: a script without a marker we recognise is somebody else's
     /// file and is never overwritten.
-    static let versionMarker = "# quickterm-hook-script v2"
+    static let versionMarker = "# quickterm-hook-script v3"
 
     /// Version markers we recognise as QuickTerm's own script (current first, older versions kept
     /// so `bakedBinary(in:)` and `healIfStale` can still identify and upgrade them in place).
     private static let acceptedVersionMarkers = [
+        "# quickterm-hook-script v3",
         "# quickterm-hook-script v2",
         "# quickterm-hook-script v1",
     ]
@@ -64,7 +65,9 @@ enum HookScript {
         # a path taken from the environment would let a project .envrc, `nix develop` or a Makefile
         # choose which binary runs on every prompt. Never read QUICKTERM_BIN here.
         QT_BIN=\(quoted)
-        [ "${1:-}" = "antigravity" ] && printf '{}\\n'
+        case "${1:-}" in antigravity|cursor) printf '{}\\n' ;; esac
+        [ -n "${GROK_HOOK_EVENT:-}" ] && [ "${1:-}" != "grok" ] && exit 0
+        [ -z "${GROK_HOOK_EVENT:-}" ] && [ -n "${CURSOR_VERSION:-}" ] && [ "${1:-}" != "cursor" ] && exit 0
         [ -n "${QUICKTERM_SOCKET:-}" ] && [ -n "${QUICKTERM_PANE:-}" ] && [ -n "${QUICKTERM_PANE_TOKEN:-}" ] || exit 0
         [ -x "$QT_BIN" ] || exit 0
         "$QT_BIN" agent-event --agent "$1" </dev/stdin >/dev/null 2>&1
@@ -91,6 +94,17 @@ enum HookScript {
     static func command(scriptPath: String, agent: String) -> String? {
         guard let quoted = quoted(scriptPath) else { return nil }
         return quoted + " " + agent
+    }
+
+    /// Split `'<scriptPath>' <agent>` back into its script path and agent id.
+    static func parseCommand(_ command: String) -> (scriptPath: String, agent: String)? {
+        guard command.hasPrefix("'") else { return nil }
+        let rest = command.dropFirst()
+        guard let endQuote = rest.firstIndex(of: "'") else { return nil }
+        let scriptPath = String(rest[..<endQuote])
+        let agent = rest[rest.index(after: endQuote)...].trimmingCharacters(in: .whitespaces)
+        guard !scriptPath.isEmpty, !agent.isEmpty else { return nil }
+        return (scriptPath, agent)
     }
 
     /// Is this config entry ours? **The path inside the command string is the whole marker.** A

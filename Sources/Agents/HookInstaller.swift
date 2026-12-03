@@ -157,7 +157,7 @@ enum HookInstaller {
         let owned = editor.ownedEvents(in: root)
         var from = detail(of: owned, install: install) ?? "absent"
         let wanted = install.events(detail: detailTier)
-        let next = try HookConfigEditor.serialize(editor.installing(events: wanted, into: root))
+        let next = try editor.serialize(editor.installing(events: wanted, into: root))
         let current = FileManager.default.contents(atPath: HookConfigEditor.resolvingLink(url).path)
 
         // The tier can be right while the file is still wrong: the app moved and the command
@@ -215,7 +215,7 @@ enum HookInstaller {
         let editor = HookConfigEditor(url: url, shape: .of(install.shape), command: command)
         let root = try editor.read() ?? [:]
         let events = install.events(detail: AgentRegistry.shared.settings.hookDetail)
-        try editor.write(try HookConfigEditor.serialize(editor.installing(events: events, into: root)))
+        try editor.write(try editor.serialize(editor.installing(events: events, into: root)))
         logger.notice("hooks installed for \(rules.id, privacy: .public): \(change.from, privacy: .public) -> \(change.to, privacy: .public)")
         return change
     }
@@ -240,7 +240,7 @@ enum HookInstaller {
             logger.notice("hooks removed for \(rules.id, privacy: .public): \(url.path, privacy: .public) deleted")
             return change
         }
-        try editor.write(try HookConfigEditor.serialize(left))
+        try editor.write(try editor.serialize(left))
         logger.notice("hooks removed for \(rules.id, privacy: .public)")
         return change
     }

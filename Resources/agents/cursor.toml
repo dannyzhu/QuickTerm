@@ -1,0 +1,41 @@
+# QuickTerm agent rules — Cursor CLI (`cursor-agent`).
+id = "cursor"
+name = "Cursor"
+process = ["cursor-agent"]
+# `~/.local/bin/cursor-agent` launches `~/.local/share/cursor-agent/versions/<v>/node`, so the
+# kernel executable basename is `node` and the versioned directory identifies Cursor CLI.
+process-path = ["/.local/share/cursor-agent/versions/"]
+
+[fields]
+session = "$.session_id"
+message = "$.message"
+tool    = "$.tool_name"
+summary = ["$.tool_input.command", "$.tool_input.file_path", "$.tool_input.path", "$.tool_input.pattern", "$.tool_input.url", "$.message"]
+error   = ["$.error_type", "$.message"]
+
+[hooks]
+workspaceOpen      = "idle"
+sessionStart       = "idle"
+beforeSubmitPrompt = "working:thinking"
+preToolUse         = "working:tool"
+postToolUse        = "working:thinking"
+postToolUseFailure = "working:thinking"
+sessionEnd         = "released"
+
+[hooks.stop]
+field = "$.status"
+
+[hooks.stop.values]
+completed = "done"
+aborted   = "idle"
+error     = "error"
+
+[install]
+shape     = "cursor"
+config    = "~/.cursor/hooks.json"
+lifecycle = ["workspaceOpen", "sessionStart", "beforeSubmitPrompt", "stop", "sessionEnd"]
+tools     = ["preToolUse", "postToolUse", "postToolUseFailure"]
+
+[resume]
+session = ["cursor-agent", "--resume", "{session}"]
+latest  = ["cursor-agent", "--continue"]

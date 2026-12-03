@@ -185,14 +185,24 @@ final class AgentRulesTests: XCTestCase {
 
         // The bundled files carry spec decision 14's arrays; Gemini has none.
         let byID = Dictionary(uniqueKeysWithValues: AgentRulesLoader.load(userDirectory: nil).rules.map { ($0.id, $0) })
+        XCTAssertEqual(byID["antigravity"]?.resume?.session, ["agy", "--resume", "{session}"])
+        XCTAssertEqual(byID["antigravity"]?.resume?.latest, ["agy", "--continue"])
         XCTAssertEqual(byID["claude-code"]?.resume?.session, ["claude", "--resume", "{session}"])
         XCTAssertEqual(byID["claude-code"]?.resume?.latest, ["claude", "--continue"])
         XCTAssertEqual(byID["codex"]?.resume?.session, ["codex", "resume", "{session}"])
         XCTAssertEqual(byID["codex"]?.resume?.latest, ["codex", "resume", "--last"])
+        XCTAssertEqual(byID["cursor"]?.resume?.session, ["cursor-agent", "--resume", "{session}"])
+        XCTAssertEqual(byID["cursor"]?.resume?.latest, ["cursor-agent", "--continue"])
         XCTAssertNotNil(byID["gemini"])
         XCTAssertNil(byID["gemini"]?.resume)
+        XCTAssertEqual(byID["grok"]?.resume?.session, ["grok", "--resume", "{session}"])
+        XCTAssertEqual(byID["grok"]?.resume?.latest, ["grok", "--continue"])
         XCTAssertEqual(byID["kiro-cli"]?.resume?.session, ["kiro-cli", "chat", "--resume-id", "{session}"])
         XCTAssertEqual(byID["kiro-cli"]?.resume?.latest, ["kiro-cli", "chat", "--resume"])
+        XCTAssertEqual(byID["omp"]?.resume?.session, ["omp", "--resume", "{session}"])
+        XCTAssertEqual(byID["omp"]?.resume?.latest, ["omp", "--continue"])
+        XCTAssertEqual(byID["pi"]?.resume?.session, ["pi", "--session", "{session}"])
+        XCTAssertEqual(byID["pi"]?.resume?.latest, ["pi", "--continue"])
     }
 
     /// Every way a `[resume]` table can be wrong is a rejection of the whole file.
@@ -226,7 +236,7 @@ final class AgentRulesTests: XCTestCase {
 
     // MARK: The bundled files
 
-    /// **All five bundled rule files load**, and everything their installers name is mapped.
+    /// **All nine bundled rule files load**, and everything their installers name is mapped.
     /// A rule file that is not in the Xcode project is not in the bundle at all, which this is
     /// also the guard against.
     func testBundledRuleFilesLoad() throws {
@@ -234,12 +244,14 @@ final class AgentRulesTests: XCTestCase {
         XCTAssertEqual(result.failures.count, 0,
                        "a bundled rule file failed to load: \(result.failures)")
         XCTAssertEqual(result.rules.map(\.id),
-                       ["antigravity", "claude-code", "codex", "gemini", "kiro-cli"])
+                       ["antigravity", "claude-code", "codex", "cursor", "gemini", "grok", "kiro-cli", "omp", "pi"])
         XCTAssertEqual(result.rules.filter { $0.install != nil }.map(\.id),
-                       ["antigravity", "claude-code", "codex", "gemini", "kiro-cli"])
+                       ["antigravity", "claude-code", "codex", "cursor", "gemini", "grok", "kiro-cli", "pi"])
         for rules in result.rules {
             XCTAssertFalse(rules.name.isEmpty)
             XCTAssertFalse(rules.process.isEmpty, "\(rules.id) names no process")
+            XCTAssertFalse(rules.process.contains("node"), "\(rules.id) must not match generic node")
+            XCTAssertFalse(rules.process.contains("bun"), "\(rules.id) must not match generic bun")
             if let install = rules.install {
                 for event in install.lifecycle + install.tools {
                     XCTAssertNotNil(rules.hooks[event], "\(rules.id) installs \(event) without mapping it")
@@ -250,10 +262,9 @@ final class AgentRulesTests: XCTestCase {
         // wording is recorded from a real session.
         let byID = Dictionary(uniqueKeysWithValues: result.rules.map { ($0.id, $0) })
         XCTAssertFalse(byID["claude-code"]?.notifications.isEmpty ?? true)
-        XCTAssertTrue(byID["codex"]?.notifications.isEmpty ?? false)
-        XCTAssertTrue(byID["gemini"]?.notifications.isEmpty ?? false)
-        XCTAssertTrue(byID["kiro-cli"]?.notifications.isEmpty ?? false)
-        XCTAssertTrue(byID["antigravity"]?.notifications.isEmpty ?? false)
+        for id in ["antigravity", "codex", "cursor", "gemini", "grok", "kiro-cli", "omp", "pi"] {
+            XCTAssertTrue(byID[id]?.notifications.isEmpty ?? false, id)
+        }
         // The native install is a symlink whose target's file name is a version number: without
         // this fragment the scan never sees Claude Code at all (2026-09-26).
         XCTAssertEqual(byID["claude-code"]?.processPath, ["/.local/share/claude/versions/"])
@@ -332,6 +343,139 @@ final class AgentRulesTests: XCTestCase {
         XCTAssertEqual(install.tools, ["PreToolUse", "PostToolUse"])
         XCTAssertEqual(kiro.resume?.session, ["kiro-cli", "chat", "--resume-id", "{session}"])
         XCTAssertEqual(kiro.resume?.latest, ["kiro-cli", "chat", "--resume"])
+    }
+
+    /// Grok CLI: native OSC 7501 (`app=grok`) for live state, standalone session-only hooks in
+    /// `~/.grok/hooks/`, versioned download path fragment, and both resume forms.
+    func testGrokRuleFileLoads() throws {
+        let result = AgentRulesLoader.load(userDirectory: nil)
+        let byID = Dictionary(uniqueKeysWithValues: result.rules.map { ($0.id, $0) })
+        let grok = try XCTUnwrap(byID["grok"], "\(result.failures)")
+        XCTAssertEqual(grok.name, "Grok")
+        XCTAssertEqual(grok.process, ["grok"])
+        XCTAssertEqual(grok.processPath, ["/.grok/downloads/grok-"])
+        XCTAssertEqual(grok.fields.session, [AgentFieldPath(head: "session_id", sub: nil)])
+        XCTAssertEqual(grok.hooks, [
+            "SessionStart": .plain(.session),
+            "UserPromptSubmit": .plain(.session),
+        ])
+        XCTAssertTrue(grok.notifications.isEmpty)
+        let install = try XCTUnwrap(grok.install)
+        XCTAssertEqual(install.shape, .grok)
+        XCTAssertEqual(install.config, "~/.grok/hooks/quickterm-agent-state.json")
+        XCTAssertEqual(install.lifecycle, ["SessionStart", "UserPromptSubmit"])
+        XCTAssertTrue(install.tools.isEmpty)
+        XCTAssertEqual(grok.resume?.session, ["grok", "--resume", "{session}"])
+        XCTAssertEqual(grok.resume?.latest, ["grok", "--continue"])
+        XCTAssertTrue(AgentSettings().isEnabled("grok"))
+        XCTAssertTrue(ConfigStore.Settings().agentsEnabled.contains("grok"))
+        let report = ProgramStatusReport(state: .working, kind: nil, progress: nil,
+                                         id: [], app: "grok", title: nil, message: nil)
+        XCTAssertEqual(ProgramStatusMapper.owner(of: report, rules: byID), "grok")
+    }
+
+    /// Cursor CLI (`cursor-agent`): flat-list hooks in `~/.cursor/hooks.json`, keyed `[hooks.stop]`
+    /// on `$.status`, versioned binary path fragment, and `cursor-agent` resume commands (never
+    /// bare `agent`, which collides with `~/.grok/bin/agent`).
+    func testCursorRuleFileLoads() throws {
+        let result = AgentRulesLoader.load(userDirectory: nil)
+        let byID = Dictionary(uniqueKeysWithValues: result.rules.map { ($0.id, $0) })
+        let cursor = try XCTUnwrap(byID["cursor"], "\(result.failures)")
+        XCTAssertEqual(cursor.name, "Cursor")
+        XCTAssertEqual(cursor.process, ["cursor-agent"])
+        XCTAssertEqual(cursor.processPath, ["/.local/share/cursor-agent/versions/"])
+        XCTAssertEqual(cursor.fields.session, [AgentFieldPath(head: "session_id", sub: nil)])
+        XCTAssertEqual(cursor.fields.message, [AgentFieldPath(head: "message", sub: nil)])
+        XCTAssertEqual(cursor.fields.tool, [AgentFieldPath(head: "tool_name", sub: nil)])
+        XCTAssertEqual(cursor.fields.summary, [
+            AgentFieldPath(head: "tool_input", sub: "command"),
+            AgentFieldPath(head: "tool_input", sub: "file_path"),
+            AgentFieldPath(head: "tool_input", sub: "path"),
+            AgentFieldPath(head: "tool_input", sub: "pattern"),
+            AgentFieldPath(head: "tool_input", sub: "url"),
+            AgentFieldPath(head: "message", sub: nil),
+        ])
+        XCTAssertEqual(cursor.fields.error, [
+            AgentFieldPath(head: "error_type", sub: nil),
+            AgentFieldPath(head: "message", sub: nil),
+        ])
+        XCTAssertEqual(cursor.hooks, [
+            "workspaceOpen": .plain(.state(.idle, nil)),
+            "sessionStart": .plain(.state(.idle, nil)),
+            "beforeSubmitPrompt": .plain(.state(.working, .thinking)),
+            "preToolUse": .plain(.state(.working, .tool)),
+            "postToolUse": .plain(.state(.working, .thinking)),
+            "postToolUseFailure": .plain(.state(.working, .thinking)),
+            "sessionEnd": .plain(.released),
+            "stop": .keyed(field: AgentFieldPath(head: "status", sub: nil), values: [
+                "completed": .state(.done, nil),
+                "aborted": .state(.idle, nil),
+                "error": .state(.error, nil),
+            ]),
+        ])
+        XCTAssertEqual(cursor.tag(for: AgentEventPayload(hookEventName: "stop", status: "completed")),
+                       .state(.done, nil))
+        XCTAssertEqual(cursor.tag(for: AgentEventPayload(hookEventName: "stop", status: "aborted")),
+                       .state(.idle, nil))
+        XCTAssertEqual(cursor.tag(for: AgentEventPayload(hookEventName: "stop", status: "error")),
+                       .state(.error, nil))
+        XCTAssertNil(cursor.tag(for: AgentEventPayload(hookEventName: "stop", status: "unknown")))
+        let install = try XCTUnwrap(cursor.install)
+        XCTAssertEqual(install.shape, .cursor)
+        XCTAssertEqual(install.config, "~/.cursor/hooks.json")
+        XCTAssertEqual(install.lifecycle, ["workspaceOpen", "sessionStart", "beforeSubmitPrompt", "stop", "sessionEnd"])
+        XCTAssertEqual(install.tools, ["preToolUse", "postToolUse", "postToolUseFailure"])
+        XCTAssertEqual(cursor.resume?.session, ["cursor-agent", "--resume", "{session}"])
+        XCTAssertEqual(cursor.resume?.latest, ["cursor-agent", "--continue"])
+        XCTAssertTrue(AgentSettings().isEnabled("cursor"))
+        XCTAssertTrue(ConfigStore.Settings().agentsEnabled.contains("cursor"))
+    }
+
+    /// Pi Coding Agent (`pi`): native OSC 7501 (`app=pi`), standalone session-id extension in
+    /// `~/.pi/agent/extensions/`, and both resume forms.
+    func testPiRuleFileLoads() throws {
+        let result = AgentRulesLoader.load(userDirectory: nil)
+        let byID = Dictionary(uniqueKeysWithValues: result.rules.map { ($0.id, $0) })
+        let pi = try XCTUnwrap(byID["pi"], "\(result.failures)")
+        XCTAssertEqual(pi.name, "Pi")
+        XCTAssertEqual(pi.process, ["pi"])
+        XCTAssertTrue(pi.processPath.isEmpty)
+        XCTAssertEqual(pi.fields.session, [AgentFieldPath(head: "session_id", sub: nil)])
+        XCTAssertEqual(pi.hooks, ["session_start": .plain(.session)])
+        XCTAssertTrue(pi.notifications.isEmpty)
+        let install = try XCTUnwrap(pi.install)
+        XCTAssertEqual(install.shape, .pi)
+        XCTAssertEqual(install.config, "~/.pi/agent/extensions/quickterm-agent-state.ts")
+        XCTAssertEqual(install.lifecycle, ["session_start"])
+        XCTAssertTrue(install.tools.isEmpty)
+        XCTAssertEqual(pi.resume?.session, ["pi", "--session", "{session}"])
+        XCTAssertEqual(pi.resume?.latest, ["pi", "--continue"])
+        XCTAssertTrue(AgentSettings().isEnabled("pi"))
+        XCTAssertTrue(ConfigStore.Settings().agentsEnabled.contains("pi"))
+        let report = ProgramStatusReport(state: .working, kind: nil, progress: nil,
+                                         id: [], app: "pi", title: nil, message: nil)
+        XCTAssertEqual(ProgramStatusMapper.owner(of: report, rules: byID), "pi")
+    }
+
+    /// Oh My Pi (`omp`): native OSC 7501 (`app=omp`), versioned symlink path fragment, no hook
+    /// installer, and both resume forms.
+    func testOMPRuleFileLoads() throws {
+        let result = AgentRulesLoader.load(userDirectory: nil)
+        let byID = Dictionary(uniqueKeysWithValues: result.rules.map { ($0.id, $0) })
+        let omp = try XCTUnwrap(byID["omp"], "\(result.failures)")
+        XCTAssertEqual(omp.name, "OMP")
+        XCTAssertEqual(omp.process, ["omp"])
+        XCTAssertEqual(omp.processPath, ["/omp/versions/"])
+        XCTAssertTrue(omp.hooks.isEmpty)
+        XCTAssertTrue(omp.notifications.isEmpty)
+        XCTAssertNil(omp.install)
+        XCTAssertEqual(omp.resume?.session, ["omp", "--resume", "{session}"])
+        XCTAssertEqual(omp.resume?.latest, ["omp", "--continue"])
+        XCTAssertTrue(AgentSettings().isEnabled("omp"))
+        XCTAssertTrue(ConfigStore.Settings().agentsEnabled.contains("omp"))
+        let report = ProgramStatusReport(state: .working, kind: nil, progress: nil,
+                                         id: [], app: "omp", title: nil, message: nil)
+        XCTAssertEqual(ProgramStatusMapper.owner(of: report, rules: byID), "omp")
     }
 
     /// A user file replaces a bundled one **whole** when the id matches, and adds an agent when

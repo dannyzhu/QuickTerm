@@ -497,4 +497,44 @@ final class AgentStateReducerTests: XCTestCase {
         let result = AgentStateReducer.reduce(withTitle, rules: agyRules, current: nil, now: now)
         XCTAssertEqual(result.status?.sessionTitle, "Named Thread")
     }
+
+    func testPiSessionHookKeepsSeenByScanFalseAndClearsUnpersistedNewSession() throws {
+        let loaded = AgentRulesLoader.load(userDirectory: nil)
+        let piRules = try XCTUnwrap(loaded.rules.first { $0.id == "pi" })
+        let sessionID = "01a06f9b-45d7-7410-a96c-06e0326810a7"
+
+        // Even if `session_start` arrives before the first OSC 7501 frame, node-hosted `pi` must
+        // keep `seenByScan == false` so an empty process scan does not drop its live status.
+        let started = AgentStateReducer.reduce(
+            .hook(agent: "pi",
+                  payload: AgentEventPayload(hookEventName: "session_start", sessionID: sessionID)),
+            rules: piRules, current: nil, now: now)
+        XCTAssertEqual(started.status?.sessionID, sessionID)
+        XCTAssertEqual(started.status?.seenByScan, false)
+
+        let idle = AgentStateReducer.reduce(
+            programRecord(.idle, app: "pi", at: 1),
+            rules: piRules, current: started.status, now: now.addingTimeInterval(1))
+        XCTAssertEqual(idle.status?.state, .idle)
+        XCTAssertEqual(idle.status?.sessionID, sessionID)
+        XCTAssertEqual(idle.status?.seenByScan, false)
+
+        let afterEmptyScan = AgentStateReducer.reduce(
+            .processes(AgentPresence(byRule: [:])),
+            rules: piRules, current: idle.status, now: now.addingTimeInterval(2))
+        XCTAssertEqual(afterEmptyScan.kind, .none)
+        XCTAssertEqual(afterEmptyScan.status?.state, .idle)
+        XCTAssertEqual(afterEmptyScan.status?.sessionID, sessionID)
+
+        // Switching to `/new` (no persisted `.jsonl` yet) clears the stale session id without
+        // disturbing the live OSC 7501 state.
+        let cleared = AgentStateReducer.reduce(
+            .hook(agent: "pi",
+                  payload: AgentEventPayload(hookEventName: "session_start", status: "clear")),
+            rules: piRules, current: afterEmptyScan.status, now: now.addingTimeInterval(3))
+        XCTAssertEqual(cleared.kind, .none)
+        XCTAssertEqual(cleared.status?.state, .idle)
+        XCTAssertNil(cleared.status?.sessionID)
+        XCTAssertNil(cleared.status?.sessionTitle)
+    }
 }

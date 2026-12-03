@@ -260,7 +260,12 @@ final class AgentRegistry: NoticeSink {
     }
 
     private static func supportsLocalSessionRefresh(_ agent: String) -> Bool {
-        agent == "antigravity" || agent == "claude-code"
+        switch agent {
+        case "antigravity", "claude-code", "cursor", "grok", "omp":
+            return true
+        default:
+            return false
+        }
     }
 
     /// Responds to a Return key press in a terminal pane: refreshes an active pane's local session

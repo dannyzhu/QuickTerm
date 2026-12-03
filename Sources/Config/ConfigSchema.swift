@@ -785,10 +785,10 @@ enum ConfigSchema {
                       helpZH: "识别终端 pane 里的 AI agent（钩子、OSC 回退、进程扫描）",
                       helpEN: "recognise agents in terminal panes (hooks, OSC fallback, process scan)"),
         ConfigKeySpec(.agents, "enabled", .stringList,
-                      default: .strings(["antigravity", "claude-code", "codex", "gemini", "kiro-cli"]),
+                      default: .strings(["antigravity", "claude-code", "codex", "cursor", "gemini", "grok", "kiro-cli", "omp", "pi"]),
                       labelZH: "启用的规则", labelEN: "Enabled rules",
-                      helpZH: "要用的规则 id 列表（内置五个；~/.config/quickterm/agents/*.toml 可覆盖或新增）",
-                      helpEN: "the rule ids to use (five are bundled; ~/.config/quickterm/agents/*.toml overrides or adds)"),
+                      helpZH: "要用的规则 id 列表（内置九个；~/.config/quickterm/agents/*.toml 可覆盖或新增）",
+                      helpEN: "the rule ids to use (nine are bundled; ~/.config/quickterm/agents/*.toml overrides or adds)"),
         ConfigKeySpec(.agents, "hook-detail",
                       .enumeration(values: ["lifecycle", "tools"], strict: true),
                       default: .string("lifecycle"),
@@ -931,8 +931,8 @@ enum ConfigSchema {
                       helpEN: "encrypt saved content with AES-GCM, the key in the login keychain; content whose key is gone is dropped"),
         ConfigKeySpec(.restore, "agent-resume", .bool, default: .bool(true),
                       labelZH: "提供恢复 agent", labelEN: "Offer agent resume",
-                      helpZH: "退出时还在运行的 AI agent（Claude Code、Codex、kiro-cli），重启后在那个 pane 里提供一键恢复上次会话；与 content 互不影响",
-                      helpEN: "offer to resume an AI agent (Claude Code, Codex, kiro-cli) that was still running in a pane at quit; independent of content"),
+                      helpZH: "退出时还在运行的 AI agent（如 Claude Code、Codex、Cursor、Grok 等），重启后在那个 pane 里提供一键恢复上次会话；与 content 互不影响",
+                      helpEN: "offer to resume an AI agent (Claude Code, Codex, Cursor, Grok, etc.) that was still running in a pane at quit; independent of content"),
     ]
 
     /// `id` -> the setting.
