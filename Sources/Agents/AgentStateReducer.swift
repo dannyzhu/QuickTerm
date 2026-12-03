@@ -141,8 +141,13 @@ enum AgentStateReducer {
             // An event this rule file does not map is still **news that the agent is alive**, and
             // the recency window is measured from "a hook was heard", not from "a hook changed
             // something": an unmapped `PostToolUse` must still keep the OSC fallback quiet.
+            // When native OSC 7501 owns the pane (`evidence == .programStatus`), `reduceNotification`
+            // already yields to `.programStatus`, whereas setting `lastHookAt` would mute future
+            // OSC 7501 transitions on a legacy unmapped hook.
             guard var status = current else { return AgentReduction(status: nil, kind: .none) }
-            status.lastHookAt = now
+            if status.evidence != .programStatus {
+                status.lastHookAt = now
+            }
             if let session = rules.fields.first(rules.fields.session, in: payload) {
                 if status.sessionID != nil && status.sessionID != session {
                     status.sessionTitle = nil

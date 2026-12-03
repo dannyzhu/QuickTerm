@@ -537,4 +537,35 @@ final class AgentStateReducerTests: XCTestCase {
         XCTAssertNil(cleared.status?.sessionID)
         XCTAssertNil(cleared.status?.sessionTitle)
     }
+
+    func testUnmappedHookDoesNotMuteProgramStatusTransitions() throws {
+        let loaded = AgentRulesLoader.load(userDirectory: nil)
+        let kiroRules = try XCTUnwrap(loaded.rules.first { $0.id == "kiro-cli" })
+        let sessionID = "sess_2395de1f-8fad-4726-a0bd-99b76767d3bf"
+
+        let working = AgentStateReducer.reduce(
+            programRecord(.working, app: "kiro-cli", at: 0),
+            rules: kiroRules, current: nil, now: now)
+        XCTAssertEqual(working.status?.state, .working)
+        XCTAssertEqual(working.status?.evidence, .programStatus)
+        XCTAssertNil(working.status?.lastHookAt)
+
+        // A legacy unmapped hook (such as `Stop` from an already-running kiro-cli session) records
+        // `sessionID` without setting `lastHookAt` so native OSC 7501 remains authoritative.
+        let afterUnmapped = AgentStateReducer.reduce(
+            .hook(agent: "kiro-cli",
+                  payload: AgentEventPayload(hookEventName: "Stop", sessionID: sessionID)),
+            rules: kiroRules, current: working.status, now: now.addingTimeInterval(1))
+        XCTAssertEqual(afterUnmapped.kind, .none)
+        XCTAssertEqual(afterUnmapped.status?.sessionID, sessionID)
+        XCTAssertNil(afterUnmapped.status?.lastHookAt)
+
+        let approval = AgentStateReducer.reduce(
+            programRecord(.blocked, kind: .permission, app: "kiro-cli", at: 2),
+            rules: kiroRules, current: afterUnmapped.status, now: now.addingTimeInterval(2))
+        XCTAssertEqual(approval.kind, .changed)
+        XCTAssertEqual(approval.status?.state, .blocked)
+        XCTAssertEqual(approval.status?.detail, .approval)
+        XCTAssertEqual(approval.status?.sessionID, sessionID)
+    }
 }

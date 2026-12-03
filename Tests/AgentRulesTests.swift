@@ -315,34 +315,66 @@ final class AgentRulesTests: XCTestCase {
         }
     }
 
-    /// kiro-cli (spec decisions 14, 22): its V3 triggers, a standalone hook file, the chat
-    /// process for presence, and both resume forms. No prompt text is read (`message` unset).
+    /// kiro-cli (V3 engine): native OSC 7501 (`app=kiro-cli`) for live state including approvals,
+    /// standalone session-only hooks in `~/.kiro/hooks/`, the chat process for presence, and both
+    /// resume forms. No prompt text is read (`message` unset).
     func testKiroRuleFileLoads() throws {
         let result = AgentRulesLoader.load(userDirectory: nil)
-        let kiro = try XCTUnwrap(result.rules.first { $0.id == "kiro-cli" }, "\(result.failures)")
+        let byID = Dictionary(uniqueKeysWithValues: result.rules.map { ($0.id, $0) })
+        let kiro = try XCTUnwrap(byID["kiro-cli"], "\(result.failures)")
         XCTAssertEqual(kiro.name, "Kiro CLI")
         XCTAssertEqual(kiro.process, ["kiro-cli"])
         XCTAssertEqual(kiro.processPath, ["/Library/Application Support/kiro-cli/"])
         XCTAssertEqual(kiro.fields.session, [AgentFieldPath(head: "session_id", sub: nil)])
-        XCTAssertEqual(kiro.fields.tool, [AgentFieldPath(head: "tool_name", sub: nil)])
-        XCTAssertEqual(kiro.fields.summary, [AgentFieldPath(head: "tool_input", sub: "command")])
+        XCTAssertTrue(kiro.fields.tool.isEmpty)
+        XCTAssertTrue(kiro.fields.summary.isEmpty)
         XCTAssertTrue(kiro.fields.message.isEmpty, "kiro sends no message; a prompt is the user's text")
         XCTAssertTrue(kiro.fields.error.isEmpty)
         XCTAssertEqual(kiro.hooks, [
-            "SessionStart": .plain(.state(.idle, nil)),
-            "UserPromptSubmit": .plain(.state(.working, .thinking)),
-            "PreToolUse": .plain(.state(.working, .tool)),
-            "PostToolUse": .plain(.state(.working, .thinking)),
-            "Stop": .plain(.state(.done, nil)),
-            "SessionEnd": .plain(.released),
+            "SessionStart": .plain(.session),
+            "UserPromptSubmit": .plain(.session),
         ])
         let install = try XCTUnwrap(kiro.install)
         XCTAssertEqual(install.shape, .kiro)
         XCTAssertEqual(install.config, "~/.kiro/hooks/quickterm-agent-state.json")
-        XCTAssertEqual(install.lifecycle, ["SessionStart", "SessionEnd", "UserPromptSubmit", "Stop"])
-        XCTAssertEqual(install.tools, ["PreToolUse", "PostToolUse"])
+        XCTAssertEqual(install.lifecycle, ["SessionStart", "UserPromptSubmit"])
+        XCTAssertTrue(install.tools.isEmpty)
         XCTAssertEqual(kiro.resume?.session, ["kiro-cli", "chat", "--resume-id", "{session}"])
         XCTAssertEqual(kiro.resume?.latest, ["kiro-cli", "chat", "--resume"])
+
+        let report = ProgramStatusReport(state: .blocked, kind: .permission, progress: nil,
+                                         id: [], app: "kiro-cli", title: nil, message: nil)
+        XCTAssertEqual(ProgramStatusMapper.owner(of: report, rules: byID), "kiro-cli")
+    }
+
+    /// Codex: native OSC 7501 (`app=codex`) for live state including immediate approval-to-working
+    /// transitions, session-only hooks in `~/.codex/hooks.json`, and both resume forms.
+    func testCodexRuleFileLoads() throws {
+        let result = AgentRulesLoader.load(userDirectory: nil)
+        let byID = Dictionary(uniqueKeysWithValues: result.rules.map { ($0.id, $0) })
+        let codex = try XCTUnwrap(byID["codex"], "\(result.failures)")
+        XCTAssertEqual(codex.name, "Codex")
+        XCTAssertEqual(codex.process, ["codex"])
+        XCTAssertEqual(codex.fields.session, [AgentFieldPath(head: "session_id", sub: nil)])
+        XCTAssertTrue(codex.fields.tool.isEmpty)
+        XCTAssertTrue(codex.fields.summary.isEmpty)
+        XCTAssertTrue(codex.fields.message.isEmpty)
+        XCTAssertTrue(codex.fields.error.isEmpty)
+        XCTAssertEqual(codex.hooks, [
+            "SessionStart": .plain(.session),
+            "UserPromptSubmit": .plain(.session),
+        ])
+        let install = try XCTUnwrap(codex.install)
+        XCTAssertEqual(install.shape, .codex)
+        XCTAssertEqual(install.config, "~/.codex/hooks.json")
+        XCTAssertEqual(install.lifecycle, ["SessionStart", "UserPromptSubmit"])
+        XCTAssertTrue(install.tools.isEmpty)
+        XCTAssertEqual(codex.resume?.session, ["codex", "resume", "{session}"])
+        XCTAssertEqual(codex.resume?.latest, ["codex", "resume", "--last"])
+
+        let report = ProgramStatusReport(state: .working, kind: nil, progress: nil,
+                                         id: [], app: "codex", title: nil, message: nil)
+        XCTAssertEqual(ProgramStatusMapper.owner(of: report, rules: byID), "codex")
     }
 
     /// Grok CLI: native OSC 7501 (`app=grok`) for live state, standalone session-only hooks in

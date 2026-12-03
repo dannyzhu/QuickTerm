@@ -261,7 +261,7 @@ final class AgentRegistry: NoticeSink {
 
     private static func supportsLocalSessionRefresh(_ agent: String) -> Bool {
         switch agent {
-        case "antigravity", "claude-code", "cursor", "grok", "omp":
+        case "antigravity", "claude-code", "codex", "cursor", "grok", "kiro-cli", "omp":
             return true
         default:
             return false

@@ -198,17 +198,60 @@ final class HookInstallerTests: XCTestCase {
         XCTAssertEqual(change.from, "absent")
     }
 
+    /// A legacy 6-trigger `~/.codex/hooks.json` written before native OSC 7501 reports `"mixed"`
+    /// and is upgraded in place on launch to `["SessionStart", "UserPromptSubmit"]` without
+    /// touching third-party hook groups on `PermissionRequest` or `PostToolUse`.
+    func testCodexLegacyHooksUpgradeInPlacePreservingThirdPartyGroups() throws {
+        let command = try HookInstaller.commandString(agent: "codex")
+        let qtGroup: [String: Any] = ["hooks": [["type": "command", "command": command, "timeout": 5]]]
+        let thirdPartyGroup: [String: Any] = ["hooks": [["type": "command", "command": "/usr/local/bin/other-codex-hook.sh", "timeout": 10]]]
+        let legacy: [String: Any] = [
+            "hooks": [
+                "SessionStart": [qtGroup],
+                "SessionEnd": [qtGroup],
+                "UserPromptSubmit": [qtGroup],
+                "PermissionRequest": [qtGroup, thirdPartyGroup],
+                "PostToolUse": [thirdPartyGroup],
+                "Stop": [qtGroup],
+                "Interrupt": [qtGroup],
+            ]
+        ]
+        let codexURL = root.appendingPathComponent(".codex/hooks.json")
+        try FileManager.default.createDirectory(at: codexURL.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try HookConfigEditor.serialize(legacy).write(to: codexURL)
+
+        XCTAssertEqual(HookInstaller.status(id: "codex").detail, "mixed")
+        let rewritten = HookInstaller.rewriteInstalledEntries()
+        XCTAssertEqual(rewritten.map(\.agent), ["codex"])
+        XCTAssertEqual(HookInstaller.status(id: "codex").detail, "lifecycle")
+        XCTAssertEqual(HookInstaller.status(id: "codex").entries,
+                       ["SessionStart", "UserPromptSubmit"])
+
+        let afterData = try XCTUnwrap(FileManager.default.contents(atPath: codexURL.path))
+        let afterRoot = try XCTUnwrap(try JSONSerialization.jsonObject(with: afterData) as? [String: Any])
+        XCTAssertEqual(commands(in: afterRoot, event: "PermissionRequest"),
+                       ["/usr/local/bin/other-codex-hook.sh"])
+        XCTAssertEqual(commands(in: afterRoot, event: "PostToolUse"),
+                       ["/usr/local/bin/other-codex-hook.sh"])
+        XCTAssertTrue(commands(in: afterRoot, event: "Stop").isEmpty)
+        XCTAssertTrue(commands(in: afterRoot, event: "Interrupt").isEmpty)
+        XCTAssertTrue(commands(in: afterRoot, event: "SessionEnd").isEmpty)
+    }
+
     // MARK: kiro-cli: a standalone hook file with a flat list
 
     /// kiro-cli's V3 global hooks: `~/.kiro/hooks/*.json`, each file `{"version": "v1", "hooks":
     /// [...]}` with one flat entry per trigger. One entry per event, five seconds (kiro counts
-    /// seconds), no matcher, and the directory is created when it is not there yet.
+    /// seconds), no matcher, and the directory is created when it is not there yet. Session-only
+    /// hooks declare no tools tier, so `hookDetail = "tools"` resolves to `"lifecycle"`, and a
+    /// legacy 4-trigger file is reported as `"mixed"` and upgraded in place on launch.
     func testKiroInstallWritesAStandaloneFile() throws {
         let directory = root.appendingPathComponent("kiro-fresh/hooks").path   // does not exist yet
         AgentRegistry.shared.settings.hookDetail = "tools"
         let change = try HookInstaller.install(id: "kiro-cli", configDir: directory)
         XCTAssertEqual(change.from, "absent")
-        XCTAssertEqual(change.to, "tools")
+        XCTAssertEqual(change.to, "lifecycle")
 
         let path = configPath("kiro-cli", in: directory)
         assertUnderRoot(path)
@@ -219,7 +262,7 @@ final class HookInstallerTests: XCTestCase {
         XCTAssertEqual(object["version"] as? String, "v1")
         let entries = try XCTUnwrap(object["hooks"] as? [[String: Any]])
         let install = try XCTUnwrap(AgentRegistry.shared.rules["kiro-cli"]?.install)
-        XCTAssertEqual(entries.compactMap { $0["trigger"] as? String }, install.events(detail: "tools"),
+        XCTAssertEqual(entries.compactMap { $0["trigger"] as? String }, install.events(detail: "lifecycle"),
                        "one entry per event, in rule-file order")
         let command = try HookInstaller.commandString(agent: "kiro-cli", configDir: directory)
         for entry in entries {
@@ -233,19 +276,33 @@ final class HookInstallerTests: XCTestCase {
 
         let status = HookInstaller.status(id: "kiro-cli", configDir: directory)
         XCTAssertTrue(status.installed)
-        XCTAssertEqual(status.detail, "tools")
-        XCTAssertEqual(status.entries, install.events(detail: "tools"))
+        XCTAssertEqual(status.detail, "lifecycle")
+        XCTAssertEqual(status.entries, install.events(detail: "lifecycle"))
 
-        // Install is a statement of the whole state: again changes nothing, a tier change drops
-        // the tool triggers rather than adding a second copy of anything.
+        // Switching hook-detail between "tools" and "lifecycle" is a no-op because kiro-cli has no
+        // tools-tier events.
         XCTAssertFalse(try HookInstaller.install(id: "kiro-cli", configDir: directory).changed)
+        XCTAssertTrue(HookInstaller.rewriteInstalledEntries(configDir: directory).isEmpty)
         AgentRegistry.shared.settings.hookDetail = "lifecycle"
-        XCTAssertEqual(try HookInstaller.plan(id: "kiro-cli", configDir: directory).from, "tools")
-        _ = try HookInstaller.install(id: "kiro-cli", configDir: directory)
-        let after = try XCTUnwrap(try editor(id: "kiro-cli", in: directory).read())
-        XCTAssertEqual((after["hooks"] as? [[String: Any]])?.compactMap { $0["trigger"] as? String },
-                       install.events(detail: "lifecycle"))
-        XCTAssertEqual(HookInstaller.status(id: "kiro-cli", configDir: directory).detail, "lifecycle")
+        XCTAssertFalse(try HookInstaller.plan(id: "kiro-cli", configDir: directory).changed)
+        XCTAssertTrue(HookInstaller.rewriteInstalledEntries(configDir: directory).isEmpty)
+
+        // A legacy 4-trigger file (written before native OSC 7501) is reported as "mixed" and
+        // upgraded in place by `rewriteInstalledEntries()` at launch.
+        let homeCommand = try HookInstaller.commandString(agent: "kiro-cli")
+        let legacyURL = root.appendingPathComponent(".kiro/hooks/quickterm-agent-state.json")
+        try FileManager.default.createDirectory(at: legacyURL.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        let legacyData = try document(
+            events: ["SessionStart", "SessionEnd", "UserPromptSubmit", "Stop"],
+            shape: .of(.kiro), command: homeCommand)
+        try legacyData.write(to: legacyURL)
+        XCTAssertEqual(HookInstaller.status(id: "kiro-cli").detail, "mixed")
+        let rewritten = HookInstaller.rewriteInstalledEntries()
+        XCTAssertEqual(rewritten.map(\.agent), ["kiro-cli"])
+        XCTAssertEqual(HookInstaller.status(id: "kiro-cli").detail, "lifecycle")
+        XCTAssertEqual(HookInstaller.status(id: "kiro-cli").entries,
+                       ["SessionStart", "UserPromptSubmit"])
     }
 
     /// A user's own entries in the same file are kept through install and uninstall, and the file

@@ -298,14 +298,6 @@ final class ControlAgentEventTests: XCTestCase {
             ("claude-code", "Stop", "done", nil, nil, false),
             ("claude-code", "StopFailure", "error", nil, nil, true),
             ("claude-code", "SessionEnd", "released", nil, nil, false),
-            ("codex", "SessionStart", "idle", nil, nil, false),
-            ("codex", "UserPromptSubmit", "working", .thinking, nil, false),
-            ("codex", "PreToolUse", "working", .tool, "shell", false),
-            ("codex", "PostToolUse", "working", .thinking, "shell", false),
-            ("codex", "PermissionRequest", "blocked", .approval, "shell", true),
-            ("codex", "Stop", "done", nil, nil, false),
-            ("codex", "Interrupt", "idle", nil, nil, false),
-            ("codex", "SessionEnd", "released", nil, nil, false),
             ("gemini", "SessionStart", "idle", nil, nil, false),
             ("gemini", "BeforeAgent", "working", .thinking, nil, false),
             ("gemini", "AfterAgent", "done", nil, nil, false),
@@ -313,12 +305,6 @@ final class ControlAgentEventTests: XCTestCase {
             ("gemini", "AfterTool", "working", .thinking, "run_shell_command", false),
             ("gemini", "Notification", "blocked", .approval, "run_shell_command", true),
             ("gemini", "SessionEnd", "released", nil, nil, false),
-            ("kiro-cli", "SessionStart", "idle", nil, nil, false),
-            ("kiro-cli", "UserPromptSubmit", "working", .thinking, nil, false),
-            ("kiro-cli", "PreToolUse", "working", .tool, "shell", false),
-            ("kiro-cli", "PostToolUse", "working", .thinking, "shell", false),
-            ("kiro-cli", "Stop", "done", nil, nil, false),
-            ("kiro-cli", "SessionEnd", "released", nil, nil, false),
         ]
         for (agent, name, state, detail, tool, needsUser) in table {
             // Each fixture is judged on its own: a state left over from the previous row would
@@ -351,6 +337,97 @@ final class ControlAgentEventTests: XCTestCase {
             }
             XCTAssertEqual(center.urgency(pane: pane.id) == .needsUser, needsUser, where_)
         }
+    }
+
+    /// Kiro CLI 3.8+ drives live state (including `blocked:permission` approvals) via native
+    /// OSC 7501 (`app=kiro-cli`), while its hooks only capture `session_id`. Concurrent
+    /// `UserPromptSubmit` / `SessionStart` hooks and legacy unmapped `Stop` hooks must never
+    /// overwrite `working` with `idle` or suppress subsequent OSC 7501 approval alarms.
+    func testKiroSessionHooksPreserveProgramStatusAndApprovalPrompt() throws {
+        defer { ProgramStatusStore.shared.paneClosed(pane.id) }
+
+        ProgramStatusStore.shared.receive(
+            ProgramStatusReport(state: .working, kind: nil, progress: nil, id: [],
+                                app: "kiro-cli", title: nil, message: nil),
+            pane: pane.id, foregroundGroup: nil)
+        XCTAssertEqual(registry.status(pane: pane.id)?.state, .working)
+        XCTAssertEqual(registry.status(pane: pane.id)?.evidence, .programStatus)
+
+        try event(try payload("UserPromptSubmit", agent: "kiro-cli"), agent: "kiro-cli").assertOK()
+        try event(try payload("SessionStart", agent: "kiro-cli"), agent: "kiro-cli").assertOK()
+        try event(try payload("Stop", agent: "kiro-cli"), agent: "kiro-cli").assertOK()
+
+        let afterHooks = try XCTUnwrap(registry.status(pane: pane.id))
+        XCTAssertEqual(afterHooks.state, .working)
+        XCTAssertEqual(afterHooks.evidence, .programStatus)
+        XCTAssertNotNil(afterHooks.sessionID)
+        XCTAssertNil(afterHooks.lastHookAt)
+
+        ProgramStatusStore.shared.receive(
+            ProgramStatusReport(state: .blocked, kind: .permission, progress: nil, id: [],
+                                app: "kiro-cli", title: nil, message: nil),
+            pane: pane.id, foregroundGroup: nil)
+        let approval = try XCTUnwrap(registry.status(pane: pane.id))
+        XCTAssertEqual(approval.state, .blocked)
+        XCTAssertEqual(approval.detail, .approval)
+        XCTAssertTrue(approval.needsUser)
+        XCTAssertEqual(center.urgency(pane: pane.id), .needsUser)
+
+        ProgramStatusStore.shared.receive(
+            ProgramStatusReport(state: .working, kind: nil, progress: nil, id: [],
+                                app: "kiro-cli", title: nil, message: nil),
+            pane: pane.id, foregroundGroup: nil)
+        XCTAssertEqual(registry.status(pane: pane.id)?.state, .working)
+        XCTAssertNotEqual(center.urgency(pane: pane.id), .needsUser)
+    }
+
+    /// Codex 0.173+ drives live state via native OSC 7501 (`app=codex`), so approving a command
+    /// clears `blocked:approval` immediately on `state=working` even while the approved tool is
+    /// still running (and even if a pre-upgrade session fires a legacy `PermissionRequest` hook).
+    func testCodexApprovalClearsImmediatelyOnProgramStatusWorking() throws {
+        defer { ProgramStatusStore.shared.paneClosed(pane.id) }
+
+        try event(try payload("SessionStart", agent: "codex"), agent: "codex").assertOK()
+        try event(try payload("UserPromptSubmit", agent: "codex"), agent: "codex").assertOK()
+
+        ProgramStatusStore.shared.receive(
+            ProgramStatusReport(state: .working, kind: nil, progress: nil, id: [],
+                                app: "codex", title: nil, message: nil),
+            pane: pane.id, foregroundGroup: nil)
+        let working = try XCTUnwrap(registry.status(pane: pane.id))
+        XCTAssertEqual(working.state, .working)
+        XCTAssertEqual(working.evidence, .programStatus)
+        XCTAssertNotNil(working.sessionID)
+        XCTAssertNil(working.lastHookAt)
+
+        ProgramStatusStore.shared.receive(
+            ProgramStatusReport(state: .blocked, kind: .permission, progress: nil, id: [],
+                                app: "codex", title: nil, message: nil),
+            pane: pane.id, foregroundGroup: nil)
+        try event(try payload("PermissionRequest", agent: "codex"), agent: "codex").assertOK()
+        let approval = try XCTUnwrap(registry.status(pane: pane.id))
+        XCTAssertEqual(approval.state, .blocked)
+        XCTAssertEqual(approval.detail, .approval)
+        XCTAssertTrue(approval.needsUser)
+        XCTAssertNil(approval.lastHookAt)
+        XCTAssertEqual(center.urgency(pane: pane.id), .needsUser)
+
+        // User approves: Codex emits `state=working` immediately while the tool runs.
+        ProgramStatusStore.shared.receive(
+            ProgramStatusReport(state: .working, kind: nil, progress: nil, id: [],
+                                app: "codex", title: nil, message: nil),
+            pane: pane.id, foregroundGroup: nil)
+        let resumed = try XCTUnwrap(registry.status(pane: pane.id))
+        XCTAssertEqual(resumed.state, .working)
+        XCTAssertFalse(resumed.needsUser)
+        XCTAssertNotEqual(center.urgency(pane: pane.id), .needsUser)
+
+        // Codex exits with bare `\x1B]7501;state=clear\x07` (no app/id).
+        ProgramStatusStore.shared.receive(
+            ProgramStatusReport(state: .clear, kind: nil, progress: nil, id: [],
+                                app: nil, title: nil, message: nil),
+            pane: pane.id, foregroundGroup: nil)
+        XCTAssertNil(registry.status(pane: pane.id))
     }
 
     // MARK: The alarm, and who may take it down

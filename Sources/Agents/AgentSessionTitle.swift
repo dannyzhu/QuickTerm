@@ -288,9 +288,11 @@ enum AgentSessionTitle {
     /// Discovers the live session ID of a running agent process before or without hooks:
     /// - Antigravity: inspects open vnode descriptors for `presence/<id>.lock` or `conversations/<id>.db`.
     /// - Claude Code: reads `~/.claude/sessions/<pid>.json`.
+    /// - Codex: inspects open vnode descriptors for `.codex/thread-writer-locks/<id>.lock`.
     /// - Cursor: inspects open vnode descriptors for `.cursor/chats/<hash>/<id>/store.db{,-wal}`.
     /// - Grok: reads `~/.grok/active_sessions.json` and falls back to open vnode descriptors under
     ///   `.grok/sessions/<encodedCwd>/<id>/`.
+    /// - Kiro CLI: reads `~/.kiro/session-leases/<sessionID>.lease` matching `pid` or `parentPid`.
     /// - OMP: resolves the controlling TTY via `proc_bsdinfo` and reads
     ///   `~/.omp/agent/terminal-sessions/<ttyName>`.
     static func lookupActiveSessionID(agent: String, pids: [pid_t],
@@ -301,10 +303,14 @@ enum AgentSessionTitle {
             return lookupAntigravityActiveSessionID(pids: pids, homeDirectory: homeDirectory)
         case "claude-code":
             return lookupClaudeActiveSessionID(pids: pids, homeDirectory: homeDirectory)
+        case "codex":
+            return lookupCodexActiveSessionID(pids: pids, homeDirectory: homeDirectory)
         case "cursor":
             return lookupCursorActiveSessionID(pids: pids, homeDirectory: homeDirectory)
         case "grok":
             return lookupGrokActiveSessionID(pids: pids, homeDirectory: homeDirectory)
+        case "kiro-cli":
+            return lookupKiroActiveSessionID(pids: pids, homeDirectory: homeDirectory)
         case "omp":
             return lookupOMPActiveSessionID(pids: pids, homeDirectory: homeDirectory)
         default:
@@ -372,6 +378,27 @@ enum AgentSessionTitle {
                 return newest.sessionID
             }
             if let newest = dbMatches.max(by: { $0.fd < $1.fd }) {
+                return newest.sessionID
+            }
+        }
+        return nil
+    }
+
+    private static func lookupCodexActiveSessionID(pids: [pid_t],
+                                                   homeDirectory: URL) -> String? {
+        let locksDir = homeDirectory.appendingPathComponent(".codex/thread-writer-locks",
+                                                            isDirectory: true)
+        let lockPrefixes = directoryPrefixes(for: locksDir)
+
+        for pid in pids where pid > 0 {
+            var lockMatches: [(fd: Int32, sessionID: String)] = []
+            for entry in openVnodePaths(pid: pid) {
+                if let stem = matchSessionStem(path: entry.path, prefixes: lockPrefixes,
+                                               suffix: ".lock") {
+                    lockMatches.append((fd: entry.fd, sessionID: stem))
+                }
+            }
+            if let newest = lockMatches.max(by: { $0.fd < $1.fd }) {
                 return newest.sessionID
             }
         }
@@ -510,6 +537,50 @@ enum AgentSessionTitle {
         return AgentResume.isValidSessionID(trimmed) ? trimmed : nil
     }
 
+    private struct KiroSessionLease: Decodable {
+        let pid: Int32?
+        let parentPid: Int32?
+        let acquiredAt: String?
+        let clientName: String?
+    }
+
+    private static func lookupKiroActiveSessionID(pids: [pid_t],
+                                                  homeDirectory: URL) -> String? {
+        let leasesDir = homeDirectory.appendingPathComponent(".kiro/session-leases", isDirectory: true)
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: leasesDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+        let pidSet = Set(pids.filter { $0 > 0 })
+        guard !pidSet.isEmpty else { return nil }
+
+        var best: (sessionID: String, acquiredAt: String)?
+        for url in entries where url.pathExtension == "lease" {
+            let fileName = url.lastPathComponent
+            let sessionID = String(fileName.dropLast(".lease".count))
+            guard AgentResume.isValidSessionID(sessionID),
+                  let data = readRegularFileData(at: url),
+                  let lease = try? JSONDecoder().decode(KiroSessionLease.self, from: data),
+                  lease.clientName == nil || lease.clientName == "kiro-cli" else {
+                continue
+            }
+            let matchesPID = lease.pid.map(pidSet.contains) ?? false
+            let matchesParent = lease.parentPid.map(pidSet.contains) ?? false
+            guard matchesPID || matchesParent else { continue }
+            let acquiredAt = lease.acquiredAt ?? ""
+            if let current = best {
+                if acquiredAt > current.acquiredAt
+                    || (acquiredAt == current.acquiredAt && sessionID > current.sessionID) {
+                    best = (sessionID, acquiredAt)
+                }
+            } else {
+                best = (sessionID, acquiredAt)
+            }
+        }
+        return best?.sessionID
+    }
+
     private struct ClaudeSessionMetadata: Decodable {
         let pid: Int32?
         let sessionId: String?
@@ -631,7 +702,7 @@ enum AgentSessionTitle {
 
     private static func supportsLaunchSessionID(_ agent: String) -> Bool {
         switch agent {
-        case "antigravity", "claude-code", "cursor", "grok", "omp":
+        case "antigravity", "claude-code", "codex", "cursor", "grok", "kiro-cli", "omp":
             return true
         default:
             return false
@@ -669,9 +740,12 @@ enum AgentSessionTitle {
     }
 
     /// Extracts a session ID passed via CLI resume flags (`--conversation`, `--resume`, `-r`,
-    /// `--session-id`, `-s`, `--session`, `--restore`).
+    /// `--session-id`, `-s`, `--session`, `--restore`) or `codex resume <id>`.
     static func parseLaunchSessionID(arguments: [String], agent: String) -> String? {
         guard !arguments.isEmpty else { return nil }
+        if agent == "codex" {
+            return parseCodexResumeSubcommand(arguments: arguments)
+        }
         let valueFlags: Set<String>
         let eqPrefixes: [String]
         switch agent {
@@ -687,6 +761,9 @@ enum AgentSessionTitle {
         case "grok":
             valueFlags = ["--resume", "-resume", "-r", "--session-id", "-session-id", "-s"]
             eqPrefixes = ["--resume=", "-resume=", "-r=", "--session-id=", "-session-id=", "-s="]
+        case "kiro-cli":
+            valueFlags = ["--resume-id", "-resume-id"]
+            eqPrefixes = ["--resume-id=", "-resume-id="]
         case "omp":
             valueFlags = ["--resume", "-resume", "-r", "--session", "-session", "--restore", "-restore"]
             eqPrefixes = ["--resume=", "-resume=", "-r=", "--session=", "-session=", "--restore=", "-restore="]
@@ -715,6 +792,39 @@ enum AgentSessionTitle {
                 continue
             }
             idx += 1
+        }
+        return nil
+    }
+
+    private static func parseCodexResumeSubcommand(arguments: [String]) -> String? {
+        var idx = 1
+        var resumeIndex: Int?
+        while idx < arguments.count {
+            let arg = arguments[idx]
+            if arg == "-c" || arg == "--config" {
+                idx += 2
+                continue
+            }
+            if arg == "resume" {
+                resumeIndex = idx
+                break
+            }
+            idx += 1
+        }
+        guard let start = resumeIndex else { return nil }
+        var pos = start + 1
+        while pos < arguments.count {
+            let arg = arguments[pos]
+            if arg == "-c" || arg == "--config" {
+                pos += 2
+                continue
+            }
+            if arg.hasPrefix("-") {
+                pos += 1
+                continue
+            }
+            let raw = stripMatchingQuotes(arg)
+            return AgentResume.isValidSessionID(raw) ? raw : nil
         }
         return nil
     }

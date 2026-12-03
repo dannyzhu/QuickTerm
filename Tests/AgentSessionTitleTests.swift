@@ -858,4 +858,120 @@ final class AgentSessionTitleTests: XCTestCase {
             "OMP History Title"
         )
     }
+
+    func testKiroSessionLeaseAndLaunchFlagLookup() throws {
+        let tempHome = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("quickterm-kiro-lease-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempHome) }
+
+        let leasesDir = tempHome.appendingPathComponent(".kiro/session-leases", isDirectory: true)
+        try FileManager.default.createDirectory(at: leasesDir, withIntermediateDirectories: true)
+
+        let olderID = "sess_11111111-1111-4111-8111-111111111111"
+        let newerID = "sess_2395de1f-8fad-4726-a0bd-99b76767d3bf"
+        let ideID = "sess_34658f5c-7b36-4d3f-a07a-360544f80f08"
+
+        try Data("""
+        {"v":1,"pid":90646,"parentPid":90639,"acquiredAt":"2026-12-03T02:10:00.000Z","clientName":"kiro-cli"}
+        """.utf8).write(to: leasesDir.appendingPathComponent("\(olderID).lease"))
+        try Data("""
+        {"v":1,"pid":90646,"parentPid":90639,"acquiredAt":"2026-12-03T02:20:08.327Z","clientName":"kiro-cli"}
+        """.utf8).write(to: leasesDir.appendingPathComponent("\(newerID).lease"))
+        try Data("""
+        {"v":1,"pid":90646,"parentPid":90639,"acquiredAt":"2026-12-03T02:30:00.000Z","clientName":"kiro-ide"}
+        """.utf8).write(to: leasesDir.appendingPathComponent("\(ideID).lease"))
+
+        XCTAssertEqual(
+            AgentSessionTitle.lookupActiveSessionID(agent: "kiro-cli", pids: [90646],
+                                                    homeDirectory: tempHome),
+            newerID
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.lookupActiveSessionID(agent: "kiro-cli", pids: [90639],
+                                                    homeDirectory: tempHome),
+            newerID
+        )
+        XCTAssertNil(
+            AgentSessionTitle.lookupActiveSessionID(agent: "kiro-cli", pids: [99999],
+                                                    homeDirectory: tempHome)
+        )
+
+        XCTAssertEqual(
+            AgentSessionTitle.parseLaunchSessionID(
+                arguments: ["kiro-cli", "chat", "--resume-id", newerID],
+                agent: "kiro-cli"
+            ),
+            newerID
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.parseLaunchSessionID(
+                terminalCommand: "kiro-cli chat --resume-id=\(newerID)",
+                agent: "kiro-cli",
+                processNames: ["kiro-cli"]
+            ),
+            newerID
+        )
+    }
+
+    func testCodexThreadWriterLockAndResumeSubcommandLookup() throws {
+        let tempHome = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("quickterm-codex-lock-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempHome) }
+
+        let locksDir = tempHome.appendingPathComponent(".codex/thread-writer-locks",
+                                                     isDirectory: true)
+        try FileManager.default.createDirectory(at: locksDir, withIntermediateDirectories: true)
+
+        let sessionID = "01a23a53-e04a-7753-9499-fdc1481ca107"
+        let lockFile = locksDir.appendingPathComponent("\(sessionID).lock")
+        FileManager.default.createFile(atPath: lockFile.path, contents: Data())
+
+        let fd = Darwin.open(lockFile.path, O_RDONLY)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        var closed = false
+        defer {
+            if !closed && fd >= 0 { _ = Darwin.close(fd) }
+        }
+
+        XCTAssertEqual(
+            AgentSessionTitle.lookupActiveSessionID(agent: "codex", pids: [getpid()],
+                                                    homeDirectory: tempHome),
+            sessionID
+        )
+        _ = Darwin.close(fd)
+        closed = true
+        XCTAssertNil(
+            AgentSessionTitle.lookupActiveSessionID(agent: "codex", pids: [getpid()],
+                                                    homeDirectory: tempHome)
+        )
+
+        XCTAssertEqual(
+            AgentSessionTitle.parseLaunchSessionID(
+                arguments: ["codex", "resume", sessionID],
+                agent: "codex"
+            ),
+            sessionID
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.parseLaunchSessionID(
+                arguments: ["codex", "resume", "-c", "model=\"o3\"", sessionID, "continue"],
+                agent: "codex"
+            ),
+            sessionID
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.parseLaunchSessionID(
+                terminalCommand: "codex resume \(sessionID)",
+                agent: "codex",
+                processNames: ["codex"]
+            ),
+            sessionID
+        )
+        XCTAssertNil(
+            AgentSessionTitle.parseLaunchSessionID(
+                arguments: ["codex", "resume", "--last"],
+                agent: "codex"
+            )
+        )
+    }
 }
