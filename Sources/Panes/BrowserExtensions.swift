@@ -139,6 +139,11 @@ final class BrowserExtensionManager: NSObject, WKWebExtensionControllerDelegate 
         }
     }
 
+    /// Directory override for a second instance (`--state-file` places Extensions beside that
+    /// archive) so a Debug launch never shares the persistent WebKit extension store with the
+    /// production app.
+    nonisolated(unsafe) static var storeDirectoryOverride: URL?
+
     override convenience init() {
         // In the test host (TEST_HOST is the real app) never touch the user's real extension
         // directory: do not load the extensions they installed, and do not rewrite their state.json
@@ -150,10 +155,11 @@ final class BrowserExtensionManager: NSObject, WKWebExtensionControllerDelegate 
             self.init(configuration: .nonPersistent(), storeDirectory: temp)
             return
         }
-        let store = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        let defaultStore = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             .map { $0.appendingPathComponent("QuickTerm/Extensions", isDirectory: true) }
             ?? FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent("Library/Application Support/QuickTerm/Extensions", isDirectory: true)
+        let store = Self.storeDirectoryOverride ?? defaultStore
         try? FileManager.default.createDirectory(at: store, withIntermediateDirectories: true)
         self.init(configuration: .init(identifier: Self.persistentIdentifier(in: store)), storeDirectory: store)
     }

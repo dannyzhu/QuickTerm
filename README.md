@@ -68,18 +68,19 @@ open "$(xcodebuild -project QuickTerm.xcodeproj -scheme QuickTerm -configuration
 
 ### Running a second instance without touching your own
 
-Three switches point a launch at other files. Each mirrors an environment variable of the same
+Four switches point a launch at other files. Each mirrors an environment variable of the same
 meaning, and **the argument wins** when both are given:
 
 | Argument | Variable | What it points elsewhere |
 |---|---|---|
 | `--config-file <path>` | `QUICKTERM_CONFIG_FILE` | `config.toml` (`~` expands) |
-| `--state-file <path>` | `QUICKTERM_STATE_FILE` | the saved session (`state.json`) |
+| `--state-file <path>` | `QUICKTERM_STATE_FILE` | the saved session (`state.json`, plus adjacent `restore/`, `engine-overlay.conf`, and `Extensions/`) |
 | `--control-socket <path>` | `QUICKTERM_CONTROL_SOCKET` | the control-plane socket |
+| `--log-file <path>` | `QUICKTERM_LOG_FILE` | diagnostic log (`diagnostics.log`; defaults beside `--state-file` when that is set) |
 
 ```bash
 open -n -a "$(xcodebuild -project QuickTerm.xcodeproj -scheme QuickTerm -configuration Debug -showBuildSettings 2>/dev/null | awk '/ BUILT_PRODUCTS_DIR/{print $3}')/QuickTerm.app" \
-  --args --config-file /tmp/qt/config.toml --state-file /tmp/qt/state.json --control-socket /tmp/qt/control.sock
+  --args --config-file /tmp/qt/config.toml --state-file /tmp/qt/state.json --control-socket /tmp/qt/control.sock --log-file /tmp/qt/diagnostics.log
 ```
 
 Use `open -n -a … --args` rather than running the binary directly whenever notifications are
@@ -135,7 +136,7 @@ A *screen* is a QuickTerm window with its own workspaces, status bar, floating l
 | Show on All Desktops | Makes this screen appear on every Space |
 | Close Screen | Closes it (asks first if processes are still running); closing the last one quits |
 
-The session is restored on the next launch: every screen, on the display it was on, with its workspaces, layouts, floating panes, each terminal's directory and each browser pane's open tabs. State is written continuously (debounced), not only at quit, and the archive is `state.json` v5 — an older QuickTerm will refuse to read it, so the first launch of this version leaves a `state.pre-v5.json` copy beside it.
+The session is restored on the next launch: every screen, on the display it was on, with its workspaces, layouts, floating panes, each terminal's directory and each browser pane's open tabs. Unplugging an external display temporarily moves its screens onto a remaining display without overwriting their saved display or frame, and plugging the display back in automatically moves each screen back to where it was. State is written continuously (debounced), not only at quit, and the archive is `state.json` v5 — an older QuickTerm will refuse to read it, so the first launch of this version leaves a `state.pre-v5.json` copy beside it.
 
 Two honest limits, both from macOS itself: **a window cannot be sent to a specific Space** (no public API — new screens open on the Space you are on, and Mission Control drags are remembered by macOS but not restorable by us), and non-native fullscreen hides the Dock and menu bar **on every display** while any screen is fullscreen, because `presentationOptions` is process-wide.
 

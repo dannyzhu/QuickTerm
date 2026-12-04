@@ -575,6 +575,13 @@ rebuilt the whole column and detached/remounted every other pane in it).
   store the UUID string from `CGDisplayCreateUUIDFromDisplayID` and resolve it at use time; restoring a position falls back UUID → localizedName → main
   screen, and always `constrainFrameRect`s into the target screen's visible area — a display that is gone affects the position only, and never loses the
   window or its layout.
+- **Hot-unplugging an external display must not erase a screen's home display**: AppKit evacuates windows onto a remaining display *before*
+  `NSApplication.didChangeScreenParametersNotification` arrives, calling `setFrame` on the fallback display cancels WindowServer's own return heuristic,
+  and the debounced `state.json` save would overwrite `display` and `frame` with the fallback display. Each `MainWindowController` now tracks
+  `ScreenPlacementState` (`preferred` + `isDisplaced`), backed by a `CGDisplayRegisterReconfigurationCallback` hook that starts the reflow debounce before
+  AppKit evacuates windows; while displaced, `windowState()` preserves `preferred`, and when the display reconnects `reflowForScreenChange` moves the
+  window back to its home display and frame (translating by display-origin delta if the arrangement shifted). Name-fallback matching excludes continuing
+  and sibling-claimed UUIDs so two identical-model monitors do not impersonate each other when one disconnects.
 - **Continuous writes to disk have to guard against writing nothing**: any moment where "the model was cleared / the controller was torn down / every
   window is closed" can collide with the debounce timer. Filter out closed controllers before writing, skip the write entirely when the snapshot is empty,
   and write synchronously on exit.

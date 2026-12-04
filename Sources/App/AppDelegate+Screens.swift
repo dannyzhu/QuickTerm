@@ -14,7 +14,8 @@ extension AppDelegate {
     @discardableResult
     func newScreen(on screen: NSScreen? = nil, inheritingFrom pane: PaneView? = nil,
                    restoring: Bool = false, id: UUID = UUID(),
-                   restoredFrame: CGRect? = nil) -> MainWindowController {
+                   restoredFrame: CGRect? = nil,
+                   restoredDisplayFrame: CGRect? = nil) -> MainWindowController {
         // Closing the last screen exported as if quitting; a new screen means the app kept running.
         session.cancelQuitExport()
         let index = screens.nextIndex()
@@ -22,6 +23,7 @@ extension AppDelegate {
             ghostty: ghostty, session: session,
             screen: screen, index: index, restoring: restoring,
             id: id, restoredFrame: restoredFrame,
+            restoredDisplayFrame: restoredDisplayFrame,
             inheritedDirectory: pane?.workingDirectory)
         screens.add(controller)
         session.sessionStore.scheduleSave()
@@ -54,10 +56,14 @@ extension AppDelegate {
         var restored: [MainWindowController] = []
         for windowState in state.windows {
             // A missing display must not lose the window: fall back to the main screen and pull the
-            // frame back into its visible area.
-            let screen = SessionStore.resolveScreen(for: windowState.display)
-            let controller = newScreen(on: screen, restoring: true, id: windowState.id,
-                                       restoredFrame: windowState.frame)
+            // frame back into its visible area, while `restore(from:)` remembers the archived
+            // display so plugging it back in later returns the screen automatically.
+            let matched = SessionStore.matchScreen(for: windowState.display)
+            let screen = matched ?? NSScreen.main
+            let controller = newScreen(
+                on: screen, restoring: true, id: windowState.id,
+                restoredFrame: windowState.frame,
+                restoredDisplayFrame: matched != nil ? windowState.display?.frame : nil)
             if !controller.restore(from: windowState) { controller.ensureStarterPane() }
             restored.append(controller)
         }

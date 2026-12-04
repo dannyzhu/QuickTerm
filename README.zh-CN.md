@@ -68,17 +68,18 @@ open "$(xcodebuild -project QuickTerm.xcodeproj -scheme QuickTerm -configuration
 
 ### 起第二个实例，不碰你自己那个
 
-三个开关可以把一次启动指到别的文件上。每个都对应一个同义的环境变量，**两个都给时以命令行参数为准**：
+四个开关可以把一次启动指到别的文件上。每个都对应一个同义的环境变量，**两个都给时以命令行参数为准**：
 
 | 参数 | 环境变量 | 指到哪 |
 |---|---|---|
 | `--config-file <path>` | `QUICKTERM_CONFIG_FILE` | `config.toml`（支持 `~`） |
-| `--state-file <path>` | `QUICKTERM_STATE_FILE` | 保存的会话（`state.json`） |
+| `--state-file <path>` | `QUICKTERM_STATE_FILE` | 保存的会话（`state.json`，以及同目录的 `restore/`、`engine-overlay.conf` 和 `Extensions/`） |
 | `--control-socket <path>` | `QUICKTERM_CONTROL_SOCKET` | 控制面 socket |
+| `--log-file <path>` | `QUICKTERM_LOG_FILE` | 诊断日志（`diagnostics.log`；若指定了 `--state-file` 则默认落在其同目录） |
 
 ```bash
 open -n -a "$(xcodebuild -project QuickTerm.xcodeproj -scheme QuickTerm -configuration Debug -showBuildSettings 2>/dev/null | awk '/ BUILT_PRODUCTS_DIR/{print $3}')/QuickTerm.app" \
-  --args --config-file /tmp/qt/config.toml --state-file /tmp/qt/state.json --control-socket /tmp/qt/control.sock
+  --args --config-file /tmp/qt/config.toml --state-file /tmp/qt/state.json --control-socket /tmp/qt/control.sock --log-file /tmp/qt/diagnostics.log
 ```
 
 只要涉及通知，就得用 `open -n -a … --args`，别直接跑二进制：从 shell 里 exec 起来的进程没有
@@ -132,7 +133,7 @@ xcodebuild -project QuickTerm.xcodeproj -scheme QuickTerm -configuration Debug t
 | 在所有桌面显示 | 让这个屏幕出现在所有桌面 |
 | 关闭屏幕 | 关掉它（还有进程在跑会先确认）；关掉最后一个 = 退出 |
 
-**一键复原**：下次启动会还原每个屏幕、它原来所在的显示器，以及各自的工作区、布局、浮动 pane、每个终端 pane 的目录、每个浏览器 pane 打开的标签页。存档是持续写的（防抖），不再只在退出时写一次；格式为 `state.json` v5——老版本 QuickTerm 读不了它，所以本版首次启动会在旁边留一份 `state.pre-v5.json` 备份。
+**一键复原**：下次启动会还原每个屏幕、它原来所在的显示器，以及各自的工作区、布局、浮动 pane、每个终端 pane 的目录、每个浏览器 pane 打开的标签页。拔掉外接显示器时，其上的屏幕会临时落到剩余显示器上，但不会覆盖原显示器与窗口位置记录；重新接上原显示器后，各屏幕会自动归位到原来的显示器与位置。存档是持续写的（防抖），不再只在退出时写一次；格式为 `state.json` v5——老版本 QuickTerm 读不了它，所以本版首次启动会在旁边留一份 `state.pre-v5.json` 备份。
 
 两条来自 macOS 本身的限制：**窗口无法被程序放到指定的虚拟桌面（Space）**——公开 API 没有这个能力，新屏幕只会开在你当前所在的桌面，你用 Mission Control 拖过去之后 macOS 会记住，但重启后我们无法复原；另外只要有任一屏幕处于非原生全屏，Dock 与菜单栏会在**所有显示器**上隐藏，因为 `presentationOptions` 是进程级的。
 

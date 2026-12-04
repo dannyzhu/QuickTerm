@@ -180,7 +180,7 @@ final class SessionStore {
     static let debounceInterval: TimeInterval = 1.5
 
     static var defaultURL: URL {
-        EngineOverlay.url.deletingLastPathComponent().appendingPathComponent("state.json")
+        EngineOverlay.defaultURL.deletingLastPathComponent().appendingPathComponent("state.json")
     }
 
     let url: URL
@@ -380,19 +380,15 @@ final class SessionStore {
     // MARK: Resolving the display and constraining the frame (spec v9 §3.3)
 
     /// Resolve the archived display identity back to an NSScreen: UUID first, then the name (only
-    /// if it matches exactly one display), then nothing.
+    /// if it matches exactly one display not excluded by `excludingUUIDs`), then nothing.
     /// A pure function with an injectable screen list, so tests can cover it.
-    static func matchScreen(for ref: DisplayRef?, in screens: [NSScreen] = NSScreen.screens) -> NSScreen? {
-        guard let ref else { return nil }
-        if let uuid = ref.uuid,
-           let hit = screens.first(where: { $0.displayUUID?.uuidString == uuid }) {
-            return hit
-        }
-        if let name = ref.name {
-            let named = screens.filter { $0.localizedName == name }
-            if named.count == 1 { return named[0] }
-        }
-        return nil
+    static func matchScreen(
+        for ref: DisplayRef?,
+        in screens: [NSScreen] = NSScreen.screens,
+        excludingUUIDs: Set<String> = []
+    ) -> NSScreen? {
+        let topology = DisplayTopology(displays: screens.map(DisplayDescriptor.init(screen:)))
+        return topology.matchIndex(for: ref, excludingUUIDs: excludingUUIDs).map { screens[$0] }
     }
 
     /// Which display a restored window lands on: anything that does not resolve falls back to the

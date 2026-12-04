@@ -108,6 +108,33 @@ final class MainWindowController: BaseTerminalController {
     let windowID: UUID
     /// The window has already been through windowWillClose (monitors and observers are torn down)
     private(set) var isClosed = false
+    /// Home display and displacement state for display hot-plug return.
+    private(set) var placementState = ScreenPlacementState()
+    /// Suppresses `noteWindowGeometryChanged` while our own code calls `window.setFrame`.
+    private var isApplyingProgrammaticFrame = false
+
+    private func withProgrammaticFrame<T>(_ body: () -> T) -> T {
+        let previous = isApplyingProgrammaticFrame
+        isApplyingProgrammaticFrame = true
+        defer { isApplyingProgrammaticFrame = previous }
+        return body()
+    }
+
+    func currentDisplayDescriptor(
+        in topology: DisplayTopology,
+        realScreens: [NSScreen]?
+    ) -> DisplayDescriptor? {
+        guard let window else { return nil }
+        if let realScreens {
+            guard let screen = window.screen else { return nil }
+            if let idx = realScreens.firstIndex(where: { $0 === screen }),
+               topology.displays.indices.contains(idx) {
+                return topology.displays[idx]
+            }
+            return DisplayDescriptor(screen: screen)
+        }
+        return topology.displayContaining(windowFrame: window.frame)
+    }
 
     /// Visible columns per screen in scrolling mode (2 by default; the menu cycles 2 -> 3 -> 4; the
     /// config's `visible-columns` wins)
@@ -293,6 +320,7 @@ final class MainWindowController: BaseTerminalController {
     init(ghostty: Ghostty.App, session: AppSession,
          screen: NSScreen? = nil, index: Int = 0, restoring: Bool = false,
          id: UUID = UUID(), restoredFrame: CGRect? = nil,
+         restoredDisplayFrame: CGRect? = nil,
          inheritedDirectory: String? = nil) {
         self.ghostty = ghostty
         self.session = session
@@ -406,7 +434,7 @@ final class MainWindowController: BaseTerminalController {
         // returns true and does nothing (AppKit complains about a "different window ((null))") -
         // hence Ghostty.moveFocus, which waits for the mount before setting it.
         if !restoring { ensureStarterPane(inheriting: inheritedDirectory) }
-        place(on: screen, restoredFrame: restoredFrame)
+        place(on: screen, restoredFrame: restoredFrame, restoredDisplayFrame: restoredDisplayFrame)
         window.makeKeyAndOrderFront(nil)
 
         // All three engine notifications carry a SurfaceView as their object and are registered
@@ -648,7 +676,18 @@ final class MainWindowController: BaseTerminalController {
             for i in floatings.indices { floatings[i].removeAll { closing.contains($0.pane.id) } }
         }
         // While fullscreen the window fills the display, so what has to be archived is the frame
-        // to restore when fullscreen ends.
+        // to restore when fullscreen ends. While displaced because the home display is unplugged,
+        // archive the home display and frame instead of the temporary fallback.
+        let (topology, realScreens) = session.currentTopology()
+        let liveDisplay = realScreens != nil
+            ? DisplayRef(screen: window?.screen)
+            : currentDisplayDescriptor(in: topology, realScreens: nil)?.displayRef
+        let archived = placementState.archivedPlacement(
+            liveDisplay: liveDisplay,
+            liveNonFullscreenFrame: savedFrame ?? window?.frame,
+            in: topology,
+            excludingUUIDs: session.excludedDisplayUUIDs(for: self, in: topology),
+            isDisplayReconfigurationInFlight: session.isScreenReflowPending)
         return WindowState(
             id: windowID,
             layouts: layouts,
@@ -658,8 +697,8 @@ final class MainWindowController: BaseTerminalController {
             // archives it would be a row of nulls taking up space for nothing.
             workspaceTitles: model.titles.contains(where: { $0 != nil }) ? model.titles : nil,
             visibleColumns: visibleColumns,
-            display: DisplayRef(screen: window?.screen),
-            frame: savedFrame ?? window?.frame,
+            display: archived.display,
+            frame: archived.frame,
             isFullscreen: isSimpleFullscreen,
             joinAllSpaces: joinsAllSpaces,
             focusedPaneID: focusedPane.flatMap { closing.contains($0.id) ? nil : $0.id })
@@ -770,6 +809,16 @@ final class MainWindowController: BaseTerminalController {
         if let target { requestFocus(to: target) }
         joinsAllSpaces = state.joinAllSpaces
         if state.isFullscreen, !isSimpleFullscreen { toggleSimpleFullscreen() }
+        if let window {
+            let (topology, realScreens) = session.currentTopology()
+            let current = currentDisplayDescriptor(in: topology, realScreens: realScreens) ?? topology.main
+            placementState.restore(
+                archivedDisplay: state.display,
+                archivedFrame: state.frame,
+                currentDisplay: current,
+                currentNonFullscreenFrame: savedFrame ?? window.frame,
+                in: topology)
+        }
         return true
     }
 
@@ -831,20 +880,52 @@ final class MainWindowController: BaseTerminalController {
     /// behavior (window.center()).
     /// A `restoredFrame` (from the archive) wins: put it back exactly, constrained only into the
     /// target display's visible area.
-    private func place(on screen: NSScreen?, restoredFrame: CGRect? = nil) {
+    private func place(
+        on screen: NSScreen?,
+        restoredFrame: CGRect? = nil,
+        restoredDisplayFrame: CGRect? = nil
+    ) {
         guard let window else { return }
+        let (topology, realScreens) = session.currentTopology()
+        func pinInitialPlacement() {
+            let current = (realScreens != nil ? screen.map(DisplayDescriptor.init(screen:)) : nil)
+                ?? currentDisplayDescriptor(in: topology, realScreens: realScreens)
+                ?? topology.main
+            if let current {
+                placementState.pin(to: current, frame: savedFrame ?? window.frame)
+            }
+        }
         if let restoredFrame {
-            guard let target = screen ?? NSScreen.main else {
-                window.setFrame(restoredFrame, display: false)
+            if realScreens == nil, let target = topology.main {
+                let fitted = DisplayPlacement.restoredFrame(
+                    restoredFrame, from: restoredDisplayFrame, into: target)
+                withProgrammaticFrame { window.setFrame(fitted, display: false) }
+                pinInitialPlacement()
                 return
             }
-            let fitted = SessionStore.constrain(restoredFrame, into: target.visibleFrame)
-            window.setFrame(window.constrainFrameRect(fitted, to: target), display: false)
+            guard let target = screen ?? NSScreen.main else {
+                withProgrammaticFrame { window.setFrame(restoredFrame, display: false) }
+                return
+            }
+            let fitted = DisplayPlacement.restoredFrame(
+                restoredFrame, from: restoredDisplayFrame, into: DisplayDescriptor(screen: target))
+            withProgrammaticFrame {
+                window.setFrame(window.constrainFrameRect(fitted, to: target), display: false)
+            }
+            pinInitialPlacement()
             return
         }
         let siblings = Self.siblingWindows(excluding: window, on: screen ?? NSScreen.main)
-        guard let target = screen ?? NSScreen.main else { window.center(); return }
-        guard screen != nil || !siblings.isEmpty else { window.center(); return }
+        guard let target = screen ?? NSScreen.main else {
+            withProgrammaticFrame { window.center() }
+            pinInitialPlacement()
+            return
+        }
+        guard screen != nil || !siblings.isEmpty else {
+            withProgrammaticFrame { window.center() }
+            pinInitialPlacement()
+            return
+        }
         let visible = target.visibleFrame
         var frame = window.frame
         frame.size.width = min(frame.width, visible.width)
@@ -856,20 +937,44 @@ final class MainWindowController: BaseTerminalController {
                                y: visible.midY - frame.height / 2 - step)
         frame.origin.x = min(max(frame.minX, visible.minX), visible.maxX - frame.width)
         frame.origin.y = min(max(frame.minY, visible.minY), visible.maxY - frame.height)
-        window.setFrame(window.constrainFrameRect(frame, to: target), display: false)
+        withProgrammaticFrame {
+            window.setFrame(window.constrainFrameRect(frame, to: target), display: false)
+        }
+        pinInitialPlacement()
     }
 
     /// Move this screen to another display: keep the window size (shrinking it if it does not fit)
     /// and land it at the same relative position it had within the old display's visible area.
     func move(to screen: NSScreen) {
-        guard let window, window.screen !== screen else { return }
-        let visible = screen.visibleFrame
+        move(to: DisplayDescriptor(screen: screen), realScreen: screen)
+    }
+
+    /// Move this screen to `display` and pin it as the new home display (explicit user or CLI
+    /// moves always override any pending displaced home display).
+    func move(to display: DisplayDescriptor, realScreen: NSScreen? = nil) {
+        guard let window else { return }
+        let (topology, realScreens) = session.currentTopology()
+        let alreadyThere: Bool
+        if let realScreen {
+            alreadyThere = window.screen === realScreen
+        } else {
+            alreadyThere = currentDisplayDescriptor(in: topology, realScreens: nil) == display
+        }
+        if alreadyThere {
+            if placementState.isDisplaced || placementState.preferred?.display != display.displayRef {
+                placementState.pin(to: display, frame: savedFrame ?? window.frame)
+            }
+            return
+        }
+        let visible = display.visibleFrame
         // While fullscreen the window fills the old display, so what actually has to move is the
         // frame that will be restored when fullscreen ends.
         var frame = savedFrame ?? window.frame
         frame.size.width = min(frame.width, visible.width)
         frame.size.height = min(frame.height, visible.height)
-        let source = (window.screen ?? NSScreen.main)?.visibleFrame
+        let source = (realScreens != nil
+            ? (window.screen ?? NSScreen.main)?.visibleFrame
+            : currentDisplayDescriptor(in: topology, realScreens: nil)?.visibleFrame)
         if let source, source.width > frame.width || source.height > frame.height {
             let rx = source.width > frame.width ? (frame.minX - source.minX) / (source.width - frame.width) : 0.5
             let ry = source.height > frame.height ? (frame.minY - source.minY) / (source.height - frame.height) : 0.5
@@ -878,16 +983,20 @@ final class MainWindowController: BaseTerminalController {
         } else {
             frame.origin = CGPoint(x: visible.midX - frame.width / 2, y: visible.midY - frame.height / 2)
         }
-        let placed = window.constrainFrameRect(frame, to: screen)
-        if savedFrame != nil {
-            // While fullscreen: the window fills the new display, and leaving fullscreen has to
-            // land on the new display too - otherwise it jumps straight back the moment you
-            // leave.
-            savedFrame = placed
-            window.setFrame(screen.frame, display: true)
-        } else {
-            window.setFrame(placed, display: true)
+        let placed = realScreen.map { window.constrainFrameRect(frame, to: $0) }
+            ?? SessionStore.constrain(frame, into: visible)
+        withProgrammaticFrame {
+            if savedFrame != nil {
+                // While fullscreen: the window fills the new display, and leaving fullscreen has to
+                // land on the new display too - otherwise it jumps straight back the moment you
+                // leave.
+                savedFrame = placed
+                window.setFrame(display.frame, display: true)
+            } else {
+                window.setFrame(placed, display: true)
+            }
         }
+        placementState.pin(to: display, frame: placed)
     }
 
     /// "Show on all desktops": there is no public API to assign a window to a Space, so
@@ -1579,43 +1688,85 @@ final class MainWindowController: BaseTerminalController {
 
     func toggleSimpleFullscreen() {
         guard let window, let screen = window.screen ?? NSScreen.main else { return }
+        let (topology, realScreens) = session.currentTopology()
+        let current = currentDisplayDescriptor(in: topology, realScreens: realScreens)
+        let fullscreenFrame = current?.frame ?? screen.frame
         if let frame = savedFrame {
             savedFrame = nil
             session.setSimpleFullscreen(false, for: self)
-            window.setFrame(frame, display: true, animate: false)
+            withProgrammaticFrame { window.setFrame(frame, display: true, animate: false) }
         } else {
             savedFrame = window.frame
             session.setSimpleFullscreen(true, for: self)
-            window.setFrame(screen.frame, display: true, animate: false)
+            withProgrammaticFrame { window.setFrame(fullscreenFrame, display: true, animate: false) }
+        }
+        if !placementState.isDisplaced, let current {
+            placementState.pin(to: current, frame: savedFrame ?? window.frame)
         }
         session.sessionStore.scheduleSave()
     }
 
     /// Refit after a display hot-plug or a resolution change (spec v9 §3.5; `AppSession` calls it
     /// per screen after the debounce).
-    /// If the target display is gone, use whichever display the window is on now - AppKit has
-    /// already moved it - and a fullscreen window refills the new display.
+    /// When the home display is gone, the screen is marked displaced and constrained onto a
+    /// remaining display without forgetting its home display or frame; when the home display
+    /// reconnects, the screen returns to it automatically.
     /// The layout is never touched because something failed to resolve: the position can make do,
     /// the content cannot be lost.
     func reflowForScreenChange() {
-        guard !isClosed, let window, let screen = window.screen ?? NSScreen.main else { return }
-        // A window in native macOS fullscreen lives in its own Space and its frame belongs to
-        // AppKit. Constraining it into visibleFrame here — which runs when the Dock reappears on
-        // another Space and fires didChangeScreenParameters — shrinks it by the Dock's height;
-        // AppKit then snaps it back to the fullscreen frame, so the height visibly jumps every time
-        // you swipe back to it. Leave a native-fullscreen window untouched (the same guard
-        // SurfaceScrollView already uses).
-        if window.styleMask.contains(.fullScreen) { return }
-        if isSimpleFullscreen {
-            // The frame to restore on leaving fullscreen has to be constrained into the new
-            // display as well, or leaving fullscreen lands off-screen.
-            savedFrame = SessionStore.constrain(savedFrame ?? window.frame, into: screen.visibleFrame)
-            if window.frame != screen.frame { window.setFrame(screen.frame, display: true) }
-            return
+        let (topology, realScreens) = session.currentTopology()
+        reflowForScreenChange(
+            in: topology,
+            realScreens: realScreens,
+            excludingUUIDs: session.excludedDisplayUUIDs(for: self, in: topology))
+    }
+
+    func reflowForScreenChange(
+        in topology: DisplayTopology,
+        realScreens: [NSScreen]?,
+        excludingUUIDs: Set<String>
+    ) {
+        guard !isClosed, let window else { return }
+        let current = currentDisplayDescriptor(in: topology, realScreens: realScreens)
+        let action = placementState.reflow(
+            currentDisplay: current,
+            windowFrame: window.frame,
+            savedFrame: savedFrame,
+            isSimpleFullscreen: isSimpleFullscreen,
+            isNativeFullscreen: window.styleMask.contains(.fullScreen),
+            in: topology,
+            excludingUUIDs: excludingUUIDs)
+        func resolveRealScreen(_ targetIndex: Int?) -> NSScreen? {
+            guard let realScreens else { return nil }
+            if let idx = targetIndex, realScreens.indices.contains(idx) {
+                return realScreens[idx]
+            }
+            return window.screen ?? NSScreen.main
         }
-        let fitted = window.constrainFrameRect(
-            SessionStore.constrain(window.frame, into: screen.visibleFrame), to: screen)
-        if fitted != window.frame { window.setFrame(fitted, display: true) }
+        switch action {
+        case .none:
+            return
+        case .applySimpleFullscreen(let targetIndex, let restoreFrame, let fullscreenFrame):
+            let targetScreen = resolveRealScreen(targetIndex)
+            let constrainedRestore = targetScreen.map { window.constrainFrameRect(restoreFrame, to: $0) }
+                ?? restoreFrame
+            savedFrame = constrainedRestore
+            if !placementState.isDisplaced, let idx = targetIndex, topology.displays.indices.contains(idx) {
+                placementState.pin(to: topology.displays[idx], frame: constrainedRestore)
+            }
+            if window.frame != fullscreenFrame {
+                withProgrammaticFrame { window.setFrame(fullscreenFrame, display: true) }
+            }
+        case .applyWindowFrame(let targetIndex, let frame):
+            let targetScreen = resolveRealScreen(targetIndex)
+            let fitted = targetScreen.map { window.constrainFrameRect(frame, to: $0) } ?? frame
+            if !placementState.isDisplaced, let idx = targetIndex, topology.displays.indices.contains(idx) {
+                placementState.pin(to: topology.displays[idx], frame: fitted)
+            }
+            if fitted != window.frame {
+                withProgrammaticFrame { window.setFrame(fitted, display: true) }
+            }
+        }
     }
 
     // MARK: Overlay panels (Walker style)
@@ -2619,16 +2770,37 @@ extension MainWindowController: NSWindowDelegate {
         NoticeCenter.noteActivityChange()
     }
 
+    /// Record a user-driven move or resize onto `placementState` (ignoring programmatic frames,
+    /// in-flight display reconfigurations and moves while displaced), then queue an archive save.
+    private func noteWindowGeometryChanged(scheduleSave: Bool = true) {
+        guard !isClosed, !isApplyingProgrammaticFrame,
+              let window, !window.styleMask.contains(.fullScreen) else { return }
+        let (topology, realScreens) = session.currentTopology()
+        let current = currentDisplayDescriptor(in: topology, realScreens: realScreens)
+        placementState.recordUserGeometryChange(
+            currentDisplay: current,
+            currentNonFullscreenFrame: savedFrame ?? window.frame,
+            in: topology,
+            excludingUUIDs: session.excludedDisplayUUIDs(for: self, in: topology),
+            isDisplayReconfigurationInFlight: session.isScreenReflowPending)
+        if scheduleSave { session.sessionStore.scheduleSave() }
+    }
+
     /// The window finished moving or resizing: archive it. Nothing is written mid-drag, since a
     /// live resize posts a notification every frame.
     func windowDidMove(_ notification: Foundation.Notification) {
-        guard !isClosed else { return }
-        session.sessionStore.scheduleSave()
+        noteWindowGeometryChanged(scheduleSave: true)
     }
 
     func windowDidEndLiveResize(_ notification: Foundation.Notification) {
-        guard !isClosed else { return }
-        session.sessionStore.scheduleSave()
+        noteWindowGeometryChanged(scheduleSave: true)
+    }
+
+    func windowDidResize(_ notification: Foundation.Notification) {
+        guard window?.inLiveResize != true else { return }
+        let prevSize = placementState.preferred?.frame.size
+        let currentSize = (savedFrame ?? window?.frame)?.size
+        noteWindowGeometryChanged(scheduleSave: prevSize != currentSize)
     }
 
     func windowWillClose(_ notification: Foundation.Notification) {

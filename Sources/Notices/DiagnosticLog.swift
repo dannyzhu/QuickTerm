@@ -36,8 +36,20 @@ final class DiagnosticLog {
     /// `~/Library/Logs/QuickTerm/diagnostics.log`. `Library/Logs` is the standard place a macOS app
     /// leaves logs the user can find in Console.app, and it is not the config or state directory, so
     /// enabling this never touches anything QuickTerm reads back.
-    let url: URL = FileManager.default.homeDirectoryForCurrentUser
+    static let defaultURL: URL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/QuickTerm/diagnostics.log")
+
+    /// Path override for a second instance (`--log-file` / `QUICKTERM_LOG_FILE`, or next to
+    /// `--state-file`) and tests, so a Debug launch never appends to the user's real log file.
+    var urlOverride: URL? {
+        didSet {
+            guard urlOverride != oldValue, isEnabled else { return }
+            close()
+            open()
+        }
+    }
+
+    var url: URL { urlOverride ?? Self.defaultURL }
 
     private let formatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()

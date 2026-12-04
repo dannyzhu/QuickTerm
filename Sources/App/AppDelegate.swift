@@ -64,6 +64,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var stateFile: String?
         /// `--control-socket` / `QUICKTERM_CONTROL_SOCKET`
         var controlSocket: String?
+        /// `--log-file` / `QUICKTERM_LOG_FILE`
+        var logFile: String?
         /// `--update-feed-url` / `QUICKTERM_UPDATE_FEED_URL`: honoured by Debug builds and by the
         /// end-to-end test's Release builds only (`UpdateController.allowsFeedOverride`)
         var updateFeed: String?
@@ -73,6 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ("--config-file", "QUICKTERM_CONFIG_FILE", \.configFile),
             ("--state-file", "QUICKTERM_STATE_FILE", \.stateFile),
             ("--control-socket", "QUICKTERM_CONTROL_SOCKET", \.controlSocket),
+            ("--log-file", "QUICKTERM_LOG_FILE", \.logFile),
             ("--update-feed-url", "QUICKTERM_UPDATE_FEED_URL", \.updateFeed),
         ]
 
@@ -120,11 +123,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var configURL: URL? { Self.expand(configFile).map { URL(fileURLWithPath: $0) } }
         var stateURL: URL? { Self.expand(stateFile).map { URL(fileURLWithPath: $0) } }
         var controlSocketPath: String? { Self.expand(controlSocket) }
+        var logURL: URL? { Self.expand(logFile).map { URL(fileURLWithPath: $0) } }
         var updateFeedURL: URL? { updateFeed.flatMap { URL(string: $0) } }
 
         /// True when this launch named nothing at all.
         var isEmpty: Bool {
-            configFile == nil && stateFile == nil && controlSocket == nil && updateFeed == nil
+            configFile == nil && stateFile == nil && controlSocket == nil && logFile == nil && updateFeed == nil
         }
 
         /// The key the end-to-end build keeps its overrides under, in its own defaults domain
@@ -171,6 +175,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         NSApp.setActivationPolicy(.regular)
 
+        // Resolve launch overrides **before** ThemeManager, Ghostty, BrowserExtensionManager or
+        // DiagnosticLog touch disk so a second instance (development / Debug smoke test) never
+        // overwrites the production app's engine-overlay.conf, Extensions store or diagnostics.log.
+        let launched = LaunchOverrides(arguments: CommandLine.arguments,
+                                       environment: ProcessInfo.processInfo.environment)
+        #if UPDATE_E2E
+        // The end-to-end build (spec §11): Sparkle's relaunch drops the arguments, so the overrides
+        // ride across it in this build's own defaults domain (`LaunchOverrides.reconciled`).
+        let overrides = launched.reconciled(with: .standard)
+        UpdateController.logger.info("E2E launch overrides (restored: \(launched.isEmpty, privacy: .public)): config=\(overrides.configFile ?? "-", privacy: .public) state=\(overrides.stateFile ?? "-", privacy: .public) socket=\(overrides.controlSocket ?? "-", privacy: .public) log=\(overrides.logFile ?? "-", privacy: .public) feed=\(overrides.updateFeed ?? "-", privacy: .public)")
+        #else
+        let overrides = launched
+        #endif
+        if let url = overrides.configURL { ConfigStore.configURLOverride = url }
+        if !Self.isRunningTests {
+            if let stateURL = overrides.stateURL {
+                let stateDir = stateURL.deletingLastPathComponent()
+                EngineOverlay.urlOverride = stateDir.appendingPathComponent("engine-overlay.conf")
+                BrowserExtensionManager.storeDirectoryOverride =
+                    stateDir.appendingPathComponent("Extensions", isDirectory: true)
+            }
+            if let logURL = overrides.logURL
+                ?? overrides.stateURL?.deletingLastPathComponent().appendingPathComponent("diagnostics.log") {
+                DiagnosticLog.shared.urlOverride = logURL
+            }
+        }
+
         // Layer 3 of the config chain: ThemeManager writes the overlay (theme colors + opacity)
         // during init, and has to run before the engine is created so that the engine already
         // carries the theme on its very first load.
@@ -212,30 +243,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // controllers no longer each read from disk and each install their own watcher.
         // Order matters here: ThemeManager and the engine both have to be ready already
         // (applyGlobalConfig writes the engine overlay and triggers one live reload).
-        // A second instance (development / smoke tests) points the saved state and the control
-        // socket elsewhere through environment variables, so running a Debug build does not steal
-        // the socket from the user's QuickTerm or overwrite their session.
-        // With neither variable set this is the normal single-instance behavior (the copy under
-        // Application Support).
-        // Arguments as well as variables, argument wins - see `LaunchOverrides`. `open -n -a
-        // QuickTerm.app --args --state-file …` is the only way to start a second instance that
-        // macOS treats as a real app (and therefore the only way to test notifications), and
-        // `open` does not pass an environment.
-        let launched = LaunchOverrides(arguments: CommandLine.arguments,
-                                       environment: ProcessInfo.processInfo.environment)
-        #if UPDATE_E2E
-        // The end-to-end build (spec §11): Sparkle's relaunch drops the arguments, so the overrides
-        // ride across it in this build's own defaults domain (`LaunchOverrides.reconciled`).
-        let overrides = launched.reconciled(with: .standard)
-        UpdateController.logger.info("E2E launch overrides (restored: \(launched.isEmpty, privacy: .public)): config=\(overrides.configFile ?? "-", privacy: .public) state=\(overrides.stateFile ?? "-", privacy: .public) socket=\(overrides.controlSocket ?? "-", privacy: .public) feed=\(overrides.updateFeed ?? "-", privacy: .public)")
-        #else
-        let overrides = launched
-        #endif
-        // The config file can be pointed elsewhere too: switches like `[control] send-text` can
-        // only be read from the config, and smoke-testing a Debug build must never touch the user's
-        // real ~/.config/quickterm/config.toml.
-        // This has to be set before loadInitialConfig.
-        if let url = overrides.configURL { ConfigStore.configURLOverride = url }
         // The updater: the gate decides once per launch (docs/superpowers/specs/2026-09-25-auto-update-design.md §8).
         // A Debug build only updates against an explicit feed override, so a build in DerivedData is
         // never replaced by a release DMG. Release builds ignore the override, except the ones

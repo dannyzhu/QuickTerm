@@ -92,6 +92,16 @@ final class AppSession {
     static let screenChangeDebounce: TimeInterval = 0.5
     private var screenParametersObserver: Any?
     private var pendingScreenReflow: DispatchWorkItem?
+    /// Injectable display topology for deterministic multi-display hot-plug tests. nil in
+    /// production, where `NSScreen.screens` and `NSScreen.main` are read directly.
+    var displayTopologyOverride: (() -> DisplayTopology)?
+    /// Display UUIDs present at the last settled display configuration, used to keep continuing
+    /// sibling monitors of the same model from impersonating an unplugged one.
+    private var settledDisplayUUIDs: Set<String> = DisplayTopology.current().uuids
+    private var displayReconfigRegistered = false
+
+    /// True while a display hot-plug, wake or resolution change is still settling.
+    var isScreenReflowPending: Bool { pendingScreenReflow != nil }
 
     init(screens: ScreenRegistry, themeManager: ThemeManager, stateURL: URL? = nil,
          controlSocketPath: String? = nil, updates: UpdateController = UpdateController(enabled: false),
@@ -131,21 +141,77 @@ final class AppSession {
         if let screenParametersObserver {
             NotificationCenter.default.removeObserver(screenParametersObserver)
         }
+        if displayReconfigRegistered {
+            CGDisplayRemoveReconfigurationCallback(
+                Self.displayReconfigurationCallback,
+                Unmanaged.passUnretained(self).toOpaque())
+        }
     }
 
     // MARK: Display hot-plug (spec v9 §3.5)
 
+    /// CoreGraphics fires this with `.beginConfigurationFlag` *before* WindowServer moves any
+    /// window off a disconnecting display, so scheduling the reflow here marks
+    /// `isScreenReflowPending` ahead of AppKit's evacuation `windowDidMove` notifications.
+    private static let displayReconfigurationCallback: CGDisplayReconfigurationCallBack = { _, _, userInfo in
+        guard let userInfo else { return }
+        let session = Unmanaged<AppSession>.fromOpaque(userInfo).takeUnretainedValue()
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { session.scheduleScreenReflow() }
+        } else {
+            DispatchQueue.main.async { session.scheduleScreenReflow() }
+        }
+    }
+
+    /// Snapshot the current connected display topology (or the test override when installed).
+    func currentTopology() -> (topology: DisplayTopology, realScreens: [NSScreen]?) {
+        if let displayTopologyOverride {
+            return (displayTopologyOverride(), nil)
+        }
+        let liveScreens = NSScreen.screens
+        let descriptors = liveScreens.map(DisplayDescriptor.init(screen:))
+        let main = NSScreen.main.map(DisplayDescriptor.init(screen:)) ?? descriptors.first
+        return (DisplayTopology(displays: descriptors, main: main), liveScreens)
+    }
+
+    /// Refresh the baseline of connected display UUIDs (used when tests swap topology overrides).
+    func syncDisplayBaseline() {
+        settledDisplayUUIDs = currentTopology().topology.uuids
+    }
+
+    /// UUIDs that must not be matched by a `localizedName` fallback for `controller`: displays
+    /// that remained continuously connected plus displays already claimed by another screen.
+    func excludedDisplayUUIDs(for controller: MainWindowController, in topology: DisplayTopology) -> Set<String> {
+        let continuing = settledDisplayUUIDs.intersection(topology.uuids)
+        let ownUUID = controller.placementState.preferred?.display.uuid
+        let otherClaimed = Set(screens.controllers.compactMap { other -> String? in
+            guard !other.isClosed, other !== controller,
+                  let uuid = other.placementState.preferred?.display.uuid,
+                  uuid != ownUUID else { return nil }
+            return uuid
+        })
+        return continuing.union(otherClaimed)
+    }
+
     /// Install the one display-change observer in the process
     func installScreenParametersObserver() {
         guard screenParametersObserver == nil else { return }
+        syncDisplayBaseline()
         screenParametersObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in
             self?.scheduleScreenReflow()
         }
+        if !AppDelegate.isRunningTests, !displayReconfigRegistered {
+            let status = CGDisplayRegisterReconfigurationCallback(
+                Self.displayReconfigurationCallback,
+                Unmanaged.passUnretained(self).toOpaque())
+            displayReconfigRegistered = (status == .success)
+        }
     }
 
-    /// After a 0.5s debounce, refit every screen to the display it currently sits on
+    /// After a 0.5s debounce, refit every screen to its home display (returning displaced screens
+    /// whose display reconnected) or to a fallback display if its home display is gone.
     func scheduleScreenReflow() {
         pendingScreenReflow?.cancel()
         let item = DispatchWorkItem { [weak self] in self?.reflowScreens() }
@@ -153,11 +219,29 @@ final class AppSession {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.screenChangeDebounce, execute: item)
     }
 
-    /// Re-constrain screen by screen (if the target display is gone AppKit has already moved the
-    /// window elsewhere, so fit it to whichever display it is on now), then queue one archive save.
+    /// Reconcile every screen against the settled display topology, then queue one archive save.
     func reflowScreens() {
         pendingScreenReflow = nil
-        for controller in screens.controllers { controller.reflowForScreenChange() }
+        let (topology, realScreens) = currentTopology()
+        let continuing = settledDisplayUUIDs.intersection(topology.uuids)
+        let liveControllers = screens.controllers.filter { !$0.isClosed }
+        // Snapshot preferred UUIDs before the loop so two screens sharing one display do not
+        // exclude each other if the display reconnected under a new port UUID.
+        let claimedByController: [(MainWindowController, String?)] = liveControllers.map {
+            ($0, $0.placementState.preferred?.display.uuid)
+        }
+        for controller in liveControllers {
+            let ownUUID = controller.placementState.preferred?.display.uuid
+            let otherClaimed = Set(claimedByController.compactMap { entry -> String? in
+                guard entry.0 !== controller, let uuid = entry.1, uuid != ownUUID else { return nil }
+                return uuid
+            })
+            controller.reflowForScreenChange(
+                in: topology,
+                realScreens: realScreens,
+                excludingUUIDs: continuing.union(otherClaimed))
+        }
+        settledDisplayUUIDs = topology.uuids
         sessionStore.scheduleSave()
     }
 

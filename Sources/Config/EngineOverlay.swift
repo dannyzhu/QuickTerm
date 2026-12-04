@@ -4,12 +4,18 @@ import Foundation
 /// M1 injected a fixed opacity and padding; from M3 on, `ThemeManager` rewrites it for the
 /// current theme.
 enum EngineOverlay {
-    static var url: URL {
+    static var defaultURL: URL {
         let dir = FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("QuickTerm", isDirectory: true)
         return dir.appendingPathComponent("engine-overlay.conf")
     }
+
+    /// Path override for a second instance (`--state-file` places the overlay beside that archive)
+    /// and tests, so a Debug instance never rewrites the production app's `engine-overlay.conf`.
+    nonisolated(unsafe) static var urlOverride: URL?
+
+    static var url: URL { urlOverride ?? defaultURL }
 
     /// Write the overlay file and return its path (nil on failure; the other layers of the
     /// chain are unaffected).

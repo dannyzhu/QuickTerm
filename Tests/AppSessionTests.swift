@@ -90,34 +90,43 @@ final class AppSessionTests: XCTestCase {
         // Arguments alone, in the form `open --args` produces: two argv entries per switch.
         let fromArguments = Overrides(
             arguments: ["QuickTerm", "--config-file", "/tmp/c.toml",
-                        "--state-file", "/tmp/s.json", "--control-socket", "/tmp/q.sock"],
+                        "--state-file", "/tmp/s.json", "--control-socket", "/tmp/q.sock",
+                        "--log-file", "/tmp/d.log"],
             environment: [:])
         XCTAssertEqual(fromArguments.configFile, "/tmp/c.toml")
         XCTAssertEqual(fromArguments.stateFile, "/tmp/s.json")
         XCTAssertEqual(fromArguments.controlSocket, "/tmp/q.sock")
+        XCTAssertEqual(fromArguments.logFile, "/tmp/d.log")
 
         // `--switch=value` is typed just as often, and means the same thing.
         XCTAssertEqual(Overrides(arguments: ["QuickTerm", "--config-file=/tmp/c.toml"],
                                  environment: [:]).configFile,
                        "/tmp/c.toml")
+        XCTAssertEqual(Overrides(arguments: ["QuickTerm", "--log-file=/tmp/d.log"],
+                                 environment: [:]).logFile,
+                       "/tmp/d.log")
 
         // No arguments: the variables still work, exactly as they did before.
         let fromEnvironment = Overrides(
             arguments: ["QuickTerm"],
             environment: ["QUICKTERM_CONFIG_FILE": "/tmp/env.toml",
                           "QUICKTERM_STATE_FILE": "/tmp/env.json",
-                          "QUICKTERM_CONTROL_SOCKET": "/tmp/env.sock"])
+                          "QUICKTERM_CONTROL_SOCKET": "/tmp/env.sock",
+                          "QUICKTERM_LOG_FILE": "/tmp/env.log"])
         XCTAssertEqual(fromEnvironment.configFile, "/tmp/env.toml")
         XCTAssertEqual(fromEnvironment.stateFile, "/tmp/env.json")
         XCTAssertEqual(fromEnvironment.controlSocket, "/tmp/env.sock")
+        XCTAssertEqual(fromEnvironment.logFile, "/tmp/env.log")
 
         // Both: the argument wins. The variable is ambient — inherited from whatever shell or CI
         // job exported it — while the argument was typed for this launch.
         let both = Overrides(
-            arguments: ["QuickTerm", "--state-file", "/tmp/arg.json"],
+            arguments: ["QuickTerm", "--state-file", "/tmp/arg.json", "--log-file", "/tmp/arg.log"],
             environment: ["QUICKTERM_STATE_FILE": "/tmp/env.json",
-                          "QUICKTERM_CONFIG_FILE": "/tmp/env.toml"])
+                          "QUICKTERM_CONFIG_FILE": "/tmp/env.toml",
+                          "QUICKTERM_LOG_FILE": "/tmp/env.log"])
         XCTAssertEqual(both.stateFile, "/tmp/arg.json", "the argument was typed for this launch")
+        XCTAssertEqual(both.logFile, "/tmp/arg.log")
         XCTAssertEqual(both.configFile, "/tmp/env.toml",
                        "and it overrides only the one it names")
 
@@ -126,9 +135,11 @@ final class AppSessionTests: XCTestCase {
         XCTAssertNil(none.configFile)
         XCTAssertNil(none.stateFile)
         XCTAssertNil(none.controlSocket)
+        XCTAssertNil(none.logFile)
         XCTAssertNil(none.configURL)
         XCTAssertNil(none.stateURL)
         XCTAssertNil(none.controlSocketPath)
+        XCTAssertNil(none.logURL)
     }
 
     /// The edges that would silently point a second instance at the user's real files: an empty
@@ -194,6 +205,45 @@ final class AppSessionTests: XCTestCase {
         XCTAssertEqual(Overrides(arguments: ["QuickTerm", "--state-file", "~/s.json"],
                                  environment: [:]).stateURL,
                        URL(fileURLWithPath: NSHomeDirectory() + "/s.json"))
+        XCTAssertEqual(Overrides(arguments: ["QuickTerm", "--log-file", "~/d.log"],
+                                 environment: [:]).logURL,
+                       URL(fileURLWithPath: NSHomeDirectory() + "/d.log"))
+    }
+
+    func testDiagnosticLogAndEngineOverlayOverridesStayOutOfDefaultPaths() throws {
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("quickterm-isolation-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let customLog = dir.appendingPathComponent("diagnostics.log")
+        let customOverlay = dir.appendingPathComponent("engine-overlay.conf")
+
+        let prevLogOverride = DiagnosticLog.shared.urlOverride
+        let prevLogEnabled = DiagnosticLog.shared.isEnabled
+        let prevOverlayOverride = EngineOverlay.urlOverride
+        defer {
+            DiagnosticLog.shared.isEnabled = prevLogEnabled
+            DiagnosticLog.shared.urlOverride = prevLogOverride
+            EngineOverlay.urlOverride = prevOverlayOverride
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        DiagnosticLog.shared.urlOverride = customLog
+        DiagnosticLog.shared.isEnabled = true
+        DiagnosticLog.shared.note("test", "isolated log entry")
+        XCTAssertEqual(DiagnosticLog.shared.url, customLog)
+        XCTAssertNotEqual(DiagnosticLog.shared.url, DiagnosticLog.defaultURL)
+        let logText = try String(contentsOf: customLog, encoding: .utf8)
+        XCTAssertTrue(logText.contains("isolated log entry"))
+
+        EngineOverlay.urlOverride = customOverlay
+        let written = EngineOverlay.install(extra: "# test override")
+        XCTAssertEqual(written, customOverlay.path)
+        XCTAssertEqual(EngineOverlay.url, customOverlay)
+        XCTAssertEqual(SessionStore.defaultURL.deletingLastPathComponent(),
+                       EngineOverlay.defaultURL.deletingLastPathComponent(),
+                       "overriding EngineOverlay must not shift SessionStore.defaultURL")
+        let overlayText = try String(contentsOf: customOverlay, encoding: .utf8)
+        XCTAssertTrue(overlayText.contains("# test override"))
     }
 
     // MARK: Shared process-level services
