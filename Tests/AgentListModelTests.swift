@@ -297,4 +297,41 @@ final class AgentListModelTests: XCTestCase {
         XCTAssertEqual(sameAsAgent.sessionNameText, "—")
         XCTAssertEqual(sameAsAgent.descriptionText, "—")
     }
+
+    // MARK: Hover selection
+
+    func testHoverSelectionRequiresPointerMovementAndPreservesKeyboardScroll() {
+        var lastMouse: CGPoint?
+
+        // Initial hover before movement seeds the cursor position without hijacking defaultSelection.
+        XCTAssertNil(AgentListModel.hoverSelection(
+            currentSelection: 3, hoveredIndex: 0, itemCount: 5,
+            mouseLocation: CGPoint(x: 400, y: 300), lastMouseLocation: &lastMouse))
+        XCTAssertEqual(lastMouse, CGPoint(x: 400, y: 300))
+
+        // Stationary pointer when rows scroll underneath (keyboard up/down) never steals selection.
+        XCTAssertNil(AgentListModel.hoverSelection(
+            currentSelection: 3, hoveredIndex: 1, itemCount: 5,
+            mouseLocation: CGPoint(x: 400, y: 300), lastMouseLocation: &lastMouse))
+
+        // Genuine pointer movement over another row selects that row.
+        XCTAssertEqual(AgentListModel.hoverSelection(
+            currentSelection: 3, hoveredIndex: 1, itemCount: 5,
+            mouseLocation: CGPoint(x: 402, y: 300), lastMouseLocation: &lastMouse), 1)
+        XCTAssertEqual(lastMouse, CGPoint(x: 402, y: 300))
+
+        // Moving inside the already-selected row updates cursor position without re-emitting selection.
+        XCTAssertNil(AgentListModel.hoverSelection(
+            currentSelection: 1, hoveredIndex: 1, itemCount: 5,
+            mouseLocation: CGPoint(x: 420, y: 305), lastMouseLocation: &lastMouse))
+        XCTAssertEqual(lastMouse, CGPoint(x: 420, y: 305))
+
+        // Out-of-bounds index is ignored safely.
+        XCTAssertNil(AgentListModel.hoverSelection(
+            currentSelection: 1, hoveredIndex: 5, itemCount: 5,
+            mouseLocation: CGPoint(x: 430, y: 310), lastMouseLocation: &lastMouse))
+        XCTAssertNil(AgentListModel.hoverSelection(
+            currentSelection: 1, hoveredIndex: -1, itemCount: 5,
+            mouseLocation: CGPoint(x: 440, y: 315), lastMouseLocation: &lastMouse))
+    }
 }

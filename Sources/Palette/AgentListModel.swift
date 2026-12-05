@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SwiftUI
 
@@ -196,6 +197,31 @@ enum AgentListModel {
         }
         return 0
     }
+
+    /// Resolves whether a hover event on `hoveredIndex` should move `panelSelection`.
+    /// Only genuine pointer movement (`>= 0.5pt` in screen coordinates) changes selection, so
+    /// opening the panel under a stationary cursor or scrolling the list with ↑/↓ never steals
+    /// keyboard selection.
+    static func hoverSelection(
+        currentSelection: Int,
+        hoveredIndex: Int,
+        itemCount: Int,
+        mouseLocation: CGPoint,
+        lastMouseLocation: inout CGPoint?
+    ) -> Int? {
+        guard let last = lastMouseLocation else {
+            lastMouseLocation = mouseLocation
+            return nil
+        }
+        guard hypot(mouseLocation.x - last.x, mouseLocation.y - last.y) >= 0.5 else {
+            return nil
+        }
+        lastMouseLocation = mouseLocation
+        guard (0..<itemCount).contains(hoveredIndex), hoveredIndex != currentSelection else {
+            return nil
+        }
+        return hoveredIndex
+    }
 }
 
 /// Walker-style running agents list rendered inside `OverlayPanelView`.
@@ -204,6 +230,9 @@ struct AgentPickerListView: View {
     @EnvironmentObject private var i18n: Localization
     @ObservedObject var model: WorkspaceModel
     let onChoose: (Int) -> Void
+
+    @State private var lastMouseLocation: CGPoint?
+    @State private var suppressNextAutoScroll = false
 
     var body: some View {
         let language = i18n.language
@@ -220,8 +249,17 @@ struct AgentPickerListView: View {
                         rowsStack(now: context.date, language: language)
                     }
                     .frame(maxHeight: 440, alignment: .top)
-                    .onAppear { proxy.scrollTo(model.panelSelection, anchor: .top) }
-                    .onChange(of: model.panelSelection) { _, sel in proxy.scrollTo(sel) }
+                    .onAppear {
+                        lastMouseLocation = NSEvent.mouseLocation
+                        proxy.scrollTo(model.panelSelection, anchor: .top)
+                    }
+                    .onChange(of: model.panelSelection) { _, sel in
+                        if suppressNextAutoScroll {
+                            suppressNextAutoScroll = false
+                            return
+                        }
+                        proxy.scrollTo(sel)
+                    }
                 }
             }
         }
@@ -305,6 +343,19 @@ struct AgentPickerListView: View {
             }
         }
         .contentShape(Rectangle())
+        .onContinuousHover { phase in
+            guard case .active = phase else { return }
+            if let next = AgentListModel.hoverSelection(
+                currentSelection: model.panelSelection,
+                hoveredIndex: index,
+                itemCount: model.agentItems.count,
+                mouseLocation: NSEvent.mouseLocation,
+                lastMouseLocation: &lastMouseLocation
+            ) {
+                suppressNextAutoScroll = true
+                model.panelSelection = next
+            }
+        }
         .onTapGesture { onChoose(index) }
     }
 
