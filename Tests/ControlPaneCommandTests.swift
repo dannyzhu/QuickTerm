@@ -470,7 +470,7 @@ final class ControlPaneCommandTests: XCTestCase {
         XCTAssertNil(payload["confirmPending"], "it landed in one pass, so nothing may report a pending confirmation")
         XCTAssertEqual(payload["panes"]?.arrayValue?.count, live, "what is reported is exactly what was really closed")
         XCTAssertTrue(controller.model.layouts[index].paneList.isEmpty, "the workspace has to be genuinely empty")
-        XCTAssertTrue(controller.model.floatings[index].isEmpty)
+        XCTAssertTrue(controller.model.floating(forWorkspace: index).isEmpty)
         XCTAssertFalse(controller.model.allPanes.contains { $0 === a || $0 === b })
     }
 

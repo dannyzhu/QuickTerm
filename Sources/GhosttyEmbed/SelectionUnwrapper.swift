@@ -830,6 +830,16 @@ enum SelectionUnwrapper {
         return false
     }
 
+    /// Explicit shell / Makefile / C-macro line continuation (`<whitespace>\` at end of line).
+    /// Userspace TUI soft-wrappers never synthesize a trailing ` \`, whereas multi-line shell
+    /// commands reaching the right margin must keep their newline after `\`.
+    private static func endsWithLineContinuationBackslash(_ content: Substring) -> Bool {
+        guard content.last == "\\" else { return false }
+        let withoutLast = content.dropLast()
+        guard let before = withoutLast.last else { return false }
+        return before == " " || before == "\t"
+    }
+
     private static func firstWhitespaceToken(_ content: Substring) -> Substring {
         if let spaceIdx = content.firstIndex(where: { $0 == " " || $0 == "\t" }) {
             return content[..<spaceIdx]
@@ -886,7 +896,10 @@ enum SelectionUnwrapper {
             return false
         }
 
-        // 4. Reject obvious code block / comment boundaries.
+        // 4. Reject obvious code block / comment / shell line-continuation boundaries.
+        if endsWithLineContinuationBackslash(prevContent) {
+            return false
+        }
         if prevContent.hasSuffix("{") || prevContent.hasSuffix("}") || prevContent.hasSuffix("*/") {
             return false
         }

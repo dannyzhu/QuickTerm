@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import XCTest
 @testable import QuickTerm
 
@@ -333,5 +335,67 @@ final class AgentListModelTests: XCTestCase {
         XCTAssertNil(AgentListModel.hoverSelection(
             currentSelection: 1, hoveredIndex: -1, itemCount: 5,
             mouseLocation: CGPoint(x: 440, y: 315), lastMouseLocation: &lastMouse))
+    }
+
+    // MARK: Adaptive viewport height
+
+    func testListViewportHeightScalesBetweenEightRowMinimumAndScreenRatios() {
+        XCTAssertEqual(AgentListModel.rowsContentHeight(rowCount: 0), 0)
+        XCTAssertEqual(AgentListModel.rowsContentHeight(rowCount: 1), 54)
+        XCTAssertEqual(AgentListModel.rowsContentHeight(rowCount: 8), 439)
+        XCTAssertEqual(AgentListModel.rowsContentHeight(rowCount: 12), 659)
+
+        // Tall screen (2000pt -> 70% ceiling = 1400pt): minimum 8 rows, grows with count up to 70%.
+        XCTAssertEqual(AgentListModel.listViewportHeight(itemCount: 1, availableHeight: 2000), 439)
+        XCTAssertEqual(AgentListModel.listViewportHeight(itemCount: 3, availableHeight: 2000), 439)
+        XCTAssertEqual(AgentListModel.listViewportHeight(itemCount: 8, availableHeight: 2000), 439)
+        XCTAssertEqual(AgentListModel.listViewportHeight(itemCount: 12, availableHeight: 2000), 659)
+        XCTAssertEqual(AgentListModel.listViewportHeight(itemCount: 20, availableHeight: 2000), 1099)
+        XCTAssertEqual(AgentListModel.listViewportHeight(itemCount: 30, availableHeight: 2000), 1400)
+
+        // Standard laptop screen (1000pt -> 70% ceiling = 700pt).
+        XCTAssertEqual(AgentListModel.listViewportHeight(itemCount: 5, availableHeight: 1000), 439)
+        XCTAssertEqual(AgentListModel.listViewportHeight(itemCount: 11, availableHeight: 1000), 604)
+        XCTAssertEqual(AgentListModel.listViewportHeight(itemCount: 16, availableHeight: 1000), 700)
+
+        // Medium window where 70% (385pt) < 8 rows (439pt) <= 90% (495pt): preserves 8-row minimum.
+        XCTAssertEqual(AgentListModel.listViewportHeight(itemCount: 3, availableHeight: 550), 439)
+        XCTAssertEqual(AgentListModel.listViewportHeight(itemCount: 8, availableHeight: 550), 439)
+        XCTAssertEqual(AgentListModel.listViewportHeight(itemCount: 15, availableHeight: 550), 439)
+
+        // Compact window where even 90% (360pt) cannot fit 8 rows: caps at 90% and scrolls.
+        XCTAssertEqual(AgentListModel.listViewportHeight(itemCount: 3, availableHeight: 400), 360)
+        XCTAssertEqual(AgentListModel.listViewportHeight(itemCount: 8, availableHeight: 400), 360)
+        XCTAssertEqual(AgentListModel.listViewportHeight(itemCount: 15, availableHeight: 400), 360)
+
+        // Missing or non-positive available height falls back to the 8-row height.
+        XCTAssertEqual(AgentListModel.listViewportHeight(itemCount: 12, availableHeight: nil), 439)
+        XCTAssertEqual(AgentListModel.listViewportHeight(itemCount: 12, availableHeight: 0), 439)
+    }
+
+    func testAgentPickerListViewHostedHeightMatchesViewportRules() {
+        let theme = ThemeManager()
+
+        func measuredHeight(itemCount: Int, availableHeight: CGFloat) -> CGFloat {
+            let model = WorkspaceModel()
+            model.agentItems = (0..<itemCount).map { idx in
+                makeItem(paneNumber: idx + 1, customTitle: "Session \(idx + 1)")
+            }
+            let view = AgentPickerListView(
+                model: model,
+                availableHeight: availableHeight,
+                onChoose: { _ in }
+            )
+            .frame(width: 700)
+            .environmentObject(theme)
+            .environmentObject(Localization.shared)
+
+            return NSHostingView(rootView: view).fittingSize.height
+        }
+
+        XCTAssertEqual(measuredHeight(itemCount: 3, availableHeight: 2000), 439, accuracy: 1)
+        XCTAssertEqual(measuredHeight(itemCount: 12, availableHeight: 2000), 659, accuracy: 1)
+        XCTAssertEqual(measuredHeight(itemCount: 30, availableHeight: 2000), 1400, accuracy: 1)
+        XCTAssertEqual(measuredHeight(itemCount: 10, availableHeight: 400), 360, accuracy: 1)
     }
 }

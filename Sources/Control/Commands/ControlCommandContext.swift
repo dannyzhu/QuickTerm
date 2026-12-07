@@ -154,7 +154,7 @@ extension ControlCommandRunner {
         }
         if let pinnedPaneIDs = pinned.paneIDs, let workspace, !drifted {
             let now = Set((controller.model.layouts[workspace].paneList
-                           + controller.model.floatings[workspace].map(\.pane)).map(\.id))
+                           + controller.model.floating(forWorkspace: workspace).map(\.pane)).map(\.id))
             if now != pinnedPaneIDs { drifted = true }
         }
         guard !drifted else {
@@ -179,7 +179,7 @@ extension ControlCommandRunner {
             }
             let closing = target.controller.model.closingPanes
             let now = Set((target.controller.model.layouts[target.workspace].paneList
-                           + target.controller.model.floatings[target.workspace].map(\.pane))
+                           + target.controller.model.floating(forWorkspace: target.workspace).map(\.pane))
                 .filter { !closing.contains($0.id) }.map(\.id))
             if now != scope.paneIDs { drifted = true }
         }

@@ -576,7 +576,7 @@ final class ControlCommandRunner {
             let resolution = try resolver.resolve(target)
             let controller = resolution.controller
             let panes = controller.model.layouts[resolution.workspace].paneList
-                + controller.model.floatings[resolution.workspace].map(\.pane)
+                + controller.model.floating(forWorkspace: resolution.workspace).map(\.pane)
             let handles = panes.map { ControlHandleRegistry.shared.handle(for: $0) }
             return PinnedSubject(
                 controller: controller, workspace: resolution.workspace, pane: nil, handle: nil,
@@ -610,7 +610,7 @@ final class ControlCommandRunner {
             for target in targets {
                 let closing = target.controller.model.closingPanes
                 let panes = (target.controller.model.layouts[target.workspace].paneList
-                    + target.controller.model.floatings[target.workspace].map(\.pane))
+                    + target.controller.model.floating(forWorkspace: target.workspace).map(\.pane))
                     .filter { !closing.contains($0.id) }
                 handles += panes.map { ControlHandleRegistry.shared.handle(for: $0) }
                 if places.count < 6 {
@@ -877,7 +877,7 @@ final class ControlCommandRunner {
                 let info = encoder.paneInfo(pane, controller: resolution.controller,
                                             workspace: resolution.workspace,
                                             at: positions[pane.id],
-                                            float: workspace.floating.contains(handle),
+                                            float: resolution.controller.controlIsFloating(pane, workspace: resolution.workspace),
                                             zoomed: workspace.zoom == handle)
                 completion(.success(id: request.id, seq: seq, resolved: resolution.echo,
                                     data: ControlPanePayload(pane: info)))

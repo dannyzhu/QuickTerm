@@ -53,6 +53,7 @@ extension AppDelegate {
         // landing mid-way would truncate the user's session.
         session?.sessionStore.beginRestore()
         defer { session?.sessionStore.endRestore() }
+        session?.restoreDisplayColumnPreferences(state.displayVisibleColumns)
         var restored: [MainWindowController] = []
         for windowState in state.windows {
             // A missing display must not lose the window: fall back to the main screen and pull the

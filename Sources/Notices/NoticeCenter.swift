@@ -671,7 +671,7 @@ final class NoticeCenter: ObservableObject {
     ///
     /// The location comes from `location(of:)` — **where the pane is now** — so a pane dragged to
     /// another workspace while an approval is pending takes its count with it. The activity pass
-    /// already runs on every `$layouts` / `$floatings` change, so the move is picked up in the
+    /// already runs on every `$layouts` / `$floating` change, so the move is picked up in the
     /// same turn (plan §1.1).
     ///
     /// `interrupting` counts the panes whose alarm has not been quieted; `needsUser` counts every

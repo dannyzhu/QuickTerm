@@ -54,7 +54,7 @@ extension ControlCommandRunner {
         }
 
         let live = controller.model.layouts[workspace].paneList.count
-            + controller.model.floatings[workspace].count
+            + controller.model.floating(forWorkspace: workspace).count
         guard live < ControlRateLimiter.maxPanesPerWorkspace else {
             // `limit`, not `denied`: nothing about this caller was refused. The ceiling is a fixed
             // number, and closing one pane makes the identical command succeed - an agent that
@@ -410,7 +410,16 @@ extension ControlCommandRunner {
                                    "pane set needs at least one value to set (--zoom / --float / --width / --ratio / --title)",
                                    hint: "quickterm pane set --help")
         }
-        let layoutName = controller.model.layouts[hit.workspace].name
+        let floatingNow = controller.controlIsFloating(hit.pane, workspace: hit.workspace)
+        let landedWorkspace: Int = {
+            if float == false, floatingNow,
+               let origin = controller.model.floating.first(where: { $0.pane === hit.pane })?.origin?.workspaceIndex,
+               controller.model.layouts.indices.contains(origin) {
+                return origin
+            }
+            return hit.workspace
+        }()
+        let layoutName = controller.model.layouts[landedWorkspace].name
         if width != nil, layoutName != "scrolling" {
             throw ControlErrorBody(.badRequest, "--width only means anything in a scrolling workspace (this one is \(layoutName))",
                                    hint: "In dwindle, use --ratio")
@@ -440,7 +449,6 @@ extension ControlCommandRunner {
 
         let base = path(controller, hit.workspace, hit.pane)
         var changes: [ControlChange] = []
-        let floatingNow = controller.controlIsFloating(hit.pane, workspace: hit.workspace)
         if let float, float != floatingNow {
             guard hit.workspace == controller.model.activeIndex else {
                 throw ControlErrorBody(
@@ -486,7 +494,7 @@ extension ControlCommandRunner {
                 if abs(ratioNow - ratio) >= 0.0005 {
                     changes.append(ControlChange("\(base).ratio", from: Self.number(ratioNow), to: Self.number(ratio)))
                 }
-            } else if floatingNow, !controller.model.layouts[hit.workspace].paneList.isEmpty {
+            } else if floatingNow, !controller.model.layouts[landedWorkspace].paneList.isEmpty {
                 // About to land back in the tiled layer while the tree already holds other panes:
                 // once inserted there is certainly a parent split.
                 changes.append(ControlChange("\(base).ratio", from: "floating (no parent split)", to: Self.number(ratio)))
@@ -566,13 +574,20 @@ extension ControlCommandRunner {
             // the re-insertion path then wipes out (insertingColumnRight / tree.inserting - both
             // clear zoom).
             if let float, float != floatingNow { controller.toggleFloat(hit.pane) }
-            if let zoom { controller.controlSetZoom(hit.pane, workspace: hit.workspace, on: zoom) }
-            if let width { controller.controlSetColumnWidth(hit.pane, workspace: hit.workspace, to: width) }
-            if let ratio { controller.controlSetSplitRatio(hit.pane, workspace: hit.workspace, to: ratio) }
+            if let zoom { controller.controlSetZoom(hit.pane, workspace: landedWorkspace, on: zoom) }
+            if let width { controller.controlSetColumnWidth(hit.pane, workspace: landedWorkspace, to: width) }
+            if let ratio { controller.controlSetSplitRatio(hit.pane, workspace: landedWorkspace, to: ratio) }
         }
-        payload.pane = paneInfo(hit, encoder: ctx.encoder)
-        payload.workspace = ctx.encoder.workspaceInfo(controller, index: hit.workspace)
-        return (hit.echo, payload)
+        let reportWorkspace = payload.applied ? landedWorkspace : hit.workspace
+        payload.pane = paneInfo(hit.pane, controller: controller, workspace: reportWorkspace,
+                                encoder: ctx.encoder)
+        payload.workspace = ctx.encoder.workspaceInfo(controller, index: reportWorkspace)
+        let echo = ResolvedTarget(screen: controller.screenIndex + 1,
+                                  screenID: controller.windowID.uuidString,
+                                  workspace: reportWorkspace + 1,
+                                  pane: handleName(hit.pane),
+                                  paneID: hit.pane.id.uuidString)
+        return (echo, payload)
     }
 
     // MARK: resize (= the things the mouse can do; hitting a limit is a no-op)

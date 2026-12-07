@@ -385,4 +385,38 @@ final class SelectionUnwrapperTests: XCTestCase {
             single
         )
     }
+
+    func testShellLineContinuationAtRightMarginPreservesNewlineWhileUnwrappingSoftWrap() {
+        let viewport = [
+            #"    mkdir -p /tmp/quickterm-debug && \"#,
+            #"    cp -n ~/.config/quickterm/config.toml /tmp/quickterm-debug/config.toml 2>/dev/null ||"#,
+            #"    true && \"#,
+            #"    open -n -a /Users/Danny/Documents/workspace/quickterm/build/debug/QuickTerm.app --args \"#,
+            #"      --config-file /tmp/quickterm-debug/config.toml \"#,
+            #"      --state-file /tmp/quickterm-debug/state.json \"#,
+            #"      --control-socket /tmp/quickterm-debug/control.sock \"#,
+            #"      --log-file /tmp/quickterm-debug/diagnostics.log"#
+        ].joined(separator: "\n")
+
+        let expected = [
+            #"    mkdir -p /tmp/quickterm-debug && \"#,
+            #"    cp -n ~/.config/quickterm/config.toml /tmp/quickterm-debug/config.toml 2>/dev/null || true && \"#,
+            #"    open -n -a /Users/Danny/Documents/workspace/quickterm/build/debug/QuickTerm.app --args \"#,
+            #"      --config-file /tmp/quickterm-debug/config.toml \"#,
+            #"      --state-file /tmp/quickterm-debug/state.json \"#,
+            #"      --control-socket /tmp/quickterm-debug/control.sock \"#,
+            #"      --log-file /tmp/quickterm-debug/diagnostics.log"#
+        ].joined(separator: "\n")
+
+        let snapshot = SelectionUnwrapper.Snapshot(
+            viewportText: viewport,
+            paneCols: 94,
+            isRectangular: false
+        )
+
+        XCTAssertEqual(
+            SelectionUnwrapper.unwrap(viewport, snapshot: snapshot, isNativeSelection: true),
+            expected
+        )
+    }
 }

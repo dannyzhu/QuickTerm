@@ -73,14 +73,15 @@ enum SpecCodec {
             }
         }
 
-        let floating = live(model.floatings[index].map(\.pane))
+        let workspaceFloating = model.floating(forWorkspace: index)
+        let floating = live(workspaceFloating.map(\.pane))
         if !floating.isEmpty {
-            spec.floating = model.floatings[index].filter { !closing.contains($0.pane.id) }.map {
+            spec.floating = workspaceFloating.filter { !closing.contains($0.pane.id) }.map {
                 FloatingSpec(rect: [rounded($0.rect.origin.x), rounded($0.rect.origin.y),
                                     rounded($0.rect.size.width), rounded($0.rect.size.height)],
                              pane: pane($0.pane, controller: controller, options: options))
             }
-            if let focused, let at = model.floatings[index].firstIndex(where: { $0.pane === focused }) {
+            if let focused, let at = workspaceFloating.firstIndex(where: { $0.pane === focused }) {
                 spec.focus = PaneRef(floating: at)
             }
         }

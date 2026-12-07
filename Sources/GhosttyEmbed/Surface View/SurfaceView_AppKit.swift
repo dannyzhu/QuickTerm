@@ -2108,7 +2108,15 @@ extension Ghostty {
             let savedTitle = try container.decodeIfPresent(String.self, forKey: .title)
             let isUserSetTitle = try container.decodeIfPresent(Bool.self, forKey: .isUserSetTitle) ?? false
             // A record that does not decode is dropped rather than losing the pane with it.
-            let agentResume = try? container.decodeIfPresent(AgentResumeRecord.self, forKey: .agentResume)
+            let decodedResume = try? container.decodeIfPresent(AgentResumeRecord.self, forKey: .agentResume)
+            let agentResume = decodedResume.map { record -> AgentResumeRecord in
+                guard !AppDelegate.isRunningTests, let session = record.session else { return record }
+                return AgentResumeRecord(
+                    agent: record.agent,
+                    session: AgentSessionTitle.sanitizeRestoredSessionID(agent: record.agent,
+                                                                         sessionID: session)
+                )
+            }
 
             // Session restore: take this pane's saved screen (the store deletes the file first)
             // and let the designated init feed it right after the surface exists. Only a pane

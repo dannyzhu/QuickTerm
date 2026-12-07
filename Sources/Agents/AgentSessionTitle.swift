@@ -288,7 +288,10 @@ enum AgentSessionTitle {
     /// Discovers the live session ID of a running agent process before or without hooks:
     /// - Antigravity: inspects open vnode descriptors for `presence/<id>.lock` or `conversations/<id>.db`.
     /// - Claude Code: reads `~/.claude/sessions/<pid>.json`.
-    /// - Codex: inspects open vnode descriptors for `.codex/thread-writer-locks/<id>.lock`.
+    /// - Codex: inspects open vnode descriptors for `.codex/thread-writer-locks/<id>.lock` and
+    ///   `.codex/sessions/.../rollout-*-<id>.jsonl`, resolves Multi-Agent v2 sub-agents to their
+    ///   root CLI parent thread, and ignores unmaterialized startup locks when Codex metadata
+    ///   storage exists.
     /// - Cursor: inspects open vnode descriptors for `.cursor/chats/<hash>/<id>/store.db{,-wal}`.
     /// - Grok: reads `~/.grok/active_sessions.json` and falls back to open vnode descriptors under
     ///   `.grok/sessions/<encodedCwd>/<id>/`.
@@ -384,25 +387,497 @@ enum AgentSessionTitle {
         return nil
     }
 
+    private enum CodexThreadInfo: Equatable {
+        case root(updatedAtMs: Int64)
+        case subagent(parentThreadID: String?)
+        case unmaterialized
+    }
+
+    /// Normalizes a live session ID reported by a hook or launch argument. For Codex, maps
+    /// Multi-Agent v2 sub-agent threads back to their root CLI parent thread (or `nil` for
+    /// parentless sub-agents such as standalone review/guardian runs).
+    @MainActor
+    static func normalizeSessionID(agent: String, sessionID: String) -> String? {
+        let home = HookInstaller.homeOverride ?? FileManager.default.homeDirectoryForCurrentUser
+        return normalizeSessionID(agent: agent, sessionID: sessionID, homeDirectory: home)
+    }
+
+    static func normalizeSessionID(agent: String, sessionID: String,
+                                   homeDirectory: URL) -> String? {
+        guard agent == "codex", AgentResume.isValidSessionID(sessionID) else {
+            return sessionID
+        }
+        let codexDir = homeDirectory.appendingPathComponent(".codex", isDirectory: true)
+        let dbURLs = codexStateDatabaseURLs(codexDir: codexDir)
+        switch codexThreadInfo(sessionID: sessionID, dbURLs: dbURLs,
+                               openRolloutPath: nil, codexDir: codexDir) {
+        case .root, .unmaterialized:
+            return sessionID
+        case .subagent:
+            return resolveCodexRootSessionID(from: sessionID, dbURLs: dbURLs,
+                                             openRolloutPaths: [:], codexDir: codexDir)
+        }
+    }
+
+    /// Sanitizes a session ID decoded from persisted session restore state at launch. For Codex,
+    /// heals persisted sub-agent IDs to their root parent ID and drops unmaterialized blank
+    /// startup UUIDs when local Codex metadata storage exists so resume falls back to `--last`.
+    @MainActor
+    static func sanitizeRestoredSessionID(agent: String, sessionID: String) -> String? {
+        let home = HookInstaller.homeOverride ?? FileManager.default.homeDirectoryForCurrentUser
+        return sanitizeRestoredSessionID(agent: agent, sessionID: sessionID, homeDirectory: home)
+    }
+
+    static func sanitizeRestoredSessionID(agent: String, sessionID: String,
+                                          homeDirectory: URL) -> String? {
+        guard AgentResume.isValidSessionID(sessionID) else { return nil }
+        guard agent == "codex" else { return sessionID }
+        let codexDir = homeDirectory.appendingPathComponent(".codex", isDirectory: true)
+        let dbURLs = codexStateDatabaseURLs(codexDir: codexDir)
+        let hasMetadataStore = !dbURLs.isEmpty
+            || FileManager.default.fileExists(atPath: codexDir.appendingPathComponent("sessions").path)
+        switch codexThreadInfo(sessionID: sessionID, dbURLs: dbURLs,
+                               openRolloutPath: nil, codexDir: codexDir) {
+        case .root:
+            return sessionID
+        case .subagent:
+            return resolveCodexRootSessionID(from: sessionID, dbURLs: dbURLs,
+                                             openRolloutPaths: [:], codexDir: codexDir)
+        case .unmaterialized:
+            return hasMetadataStore ? nil : sessionID
+        }
+    }
+
     private static func lookupCodexActiveSessionID(pids: [pid_t],
                                                    homeDirectory: URL) -> String? {
-        let locksDir = homeDirectory.appendingPathComponent(".codex/thread-writer-locks",
-                                                            isDirectory: true)
+        let codexDir = homeDirectory.appendingPathComponent(".codex", isDirectory: true)
+        let locksDir = codexDir.appendingPathComponent("thread-writer-locks", isDirectory: true)
         let lockPrefixes = directoryPrefixes(for: locksDir)
+        let sessionPrefixes = directoryPrefixes(for: codexDir.appendingPathComponent("sessions", isDirectory: true))
+            + directoryPrefixes(for: codexDir.appendingPathComponent("archived_sessions", isDirectory: true))
+        let dbURLs = codexStateDatabaseURLs(codexDir: codexDir)
+        let hasMetadataStore = !dbURLs.isEmpty
+            || FileManager.default.fileExists(atPath: codexDir.appendingPathComponent("sessions").path)
 
         for pid in pids where pid > 0 {
-            var lockMatches: [(fd: Int32, sessionID: String)] = []
+            var locksByID: [String: (fd: Int32, path: String)] = [:]
+            var rolloutsByID: [String: (fd: Int32, path: String)] = [:]
             for entry in openVnodePaths(pid: pid) {
                 if let stem = matchSessionStem(path: entry.path, prefixes: lockPrefixes,
                                                suffix: ".lock") {
-                    lockMatches.append((fd: entry.fd, sessionID: stem))
+                    if let existing = locksByID[stem], existing.fd >= entry.fd { continue }
+                    locksByID[stem] = (fd: entry.fd, path: entry.path)
+                } else if let stem = extractCodexRolloutSessionID(path: entry.path,
+                                                                  prefixes: sessionPrefixes) {
+                    if let existing = rolloutsByID[stem], existing.fd >= entry.fd { continue }
+                    rolloutsByID[stem] = (fd: entry.fd, path: entry.path)
                 }
             }
-            if let newest = lockMatches.max(by: { $0.fd < $1.fd }) {
-                return newest.sessionID
+
+            var candidateIDs: [String] = []
+            var seenCandidates: Set<String> = []
+            for id in locksByID.keys where seenCandidates.insert(id).inserted {
+                candidateIDs.append(id)
+            }
+            for id in rolloutsByID.keys where seenCandidates.insert(id).inserted {
+                candidateIDs.append(id)
+            }
+            guard !candidateIDs.isEmpty else { continue }
+
+            let openRolloutPaths = rolloutsByID.mapValues(\.path)
+            var rootUpdatedAtMs: [String: Int64] = [:]
+            var unmaterializedIDs: [String] = []
+
+            for candidateID in candidateIDs {
+                switch codexThreadInfo(sessionID: candidateID, dbURLs: dbURLs,
+                                       openRolloutPath: openRolloutPaths[candidateID],
+                                       codexDir: codexDir) {
+                case .root(let updatedAtMs):
+                    rootUpdatedAtMs[candidateID] = max(rootUpdatedAtMs[candidateID] ?? 0, updatedAtMs)
+                case .subagent:
+                    if let rootID = resolveCodexRootSessionID(from: candidateID, dbURLs: dbURLs,
+                                                              openRolloutPaths: openRolloutPaths,
+                                                              codexDir: codexDir) {
+                        if rootUpdatedAtMs[rootID] == nil {
+                            if case .root(let rootMs) = codexThreadInfo(
+                                sessionID: rootID, dbURLs: dbURLs,
+                                openRolloutPath: openRolloutPaths[rootID],
+                                codexDir: codexDir
+                            ) {
+                                rootUpdatedAtMs[rootID] = rootMs
+                            } else {
+                                rootUpdatedAtMs[rootID] = 0
+                            }
+                        }
+                    }
+                case .unmaterialized:
+                    unmaterializedIDs.append(candidateID)
+                }
+            }
+
+            if !rootUpdatedAtMs.isEmpty {
+                let best = rootUpdatedAtMs.keys.max { lhs, rhs in
+                    codexRootRank(lhs, updatedAtMs: rootUpdatedAtMs[lhs] ?? 0,
+                                  locksByID: locksByID, rolloutsByID: rolloutsByID)
+                    < codexRootRank(rhs, updatedAtMs: rootUpdatedAtMs[rhs] ?? 0,
+                                    locksByID: locksByID, rolloutsByID: rolloutsByID)
+                }
+                if let best { return best }
+            } else if !hasMetadataStore {
+                let best = unmaterializedIDs.max { lhs, rhs in
+                    let lMtime = fileModificationTimeMs(locksByID[lhs]?.path)
+                    let rMtime = fileModificationTimeMs(locksByID[rhs]?.path)
+                    let lFD = locksByID[lhs]?.fd ?? -1
+                    let rFD = locksByID[rhs]?.fd ?? -1
+                    return (lMtime, lFD) < (rMtime, rFD)
+                }
+                if let best { return best }
             }
         }
         return nil
+    }
+
+    private static func codexRootRank(
+        _ sessionID: String,
+        updatedAtMs: Int64,
+        locksByID: [String: (fd: Int32, path: String)],
+        rolloutsByID: [String: (fd: Int32, path: String)]
+    ) -> (Int, Int64, Int32) {
+        let hasOpenRollout = rolloutsByID[sessionID] != nil ? 1 : 0
+        let lockMtime = fileModificationTimeMs(locksByID[sessionID]?.path)
+        let rolloutMtime = fileModificationTimeMs(rolloutsByID[sessionID]?.path)
+        let activityMs = max(updatedAtMs, max(lockMtime, rolloutMtime))
+        let maxFD = max(locksByID[sessionID]?.fd ?? -1, rolloutsByID[sessionID]?.fd ?? -1)
+        return (hasOpenRollout, activityMs, maxFD)
+    }
+
+    private static func codexStateDatabaseURLs(codexDir: URL) -> [URL] {
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: codexDir, includingPropertiesForKeys: [.isRegularFileKey], options: []
+        ) else {
+            return []
+        }
+        var ranked: [(version: Int, url: URL)] = []
+        for url in entries {
+            let name = url.lastPathComponent
+            if name == "state.sqlite" {
+                ranked.append((0, url))
+                continue
+            }
+            guard name.hasPrefix("state_"), name.hasSuffix(".sqlite") else { continue }
+            let middle = name.dropFirst("state_".count).dropLast(".sqlite".count)
+            guard !middle.isEmpty, let version = Int(middle) else { continue }
+            ranked.append((version, url))
+        }
+        return ranked.sorted { $0.version > $1.version }.map(\.url)
+    }
+
+    private static func codexThreadInfo(sessionID: String, dbURLs: [URL],
+                                        openRolloutPath: String?, codexDir: URL) -> CodexThreadInfo {
+        for dbURL in dbURLs {
+            if let info = readCodexThreadInfoFromSQLite(dbURL: dbURL, sessionID: sessionID) {
+                return info
+            }
+        }
+        if let openRolloutPath,
+           let info = readCodexRolloutSessionMeta(at: URL(fileURLWithPath: openRolloutPath),
+                                                  expectedID: sessionID) {
+            return info
+        }
+        if let rolloutURL = findCodexRolloutFile(sessionID: sessionID, codexDir: codexDir),
+           let info = readCodexRolloutSessionMeta(at: rolloutURL, expectedID: sessionID) {
+            return info
+        }
+        return .unmaterialized
+    }
+
+    private static func resolveCodexRootSessionID(from sessionID: String, dbURLs: [URL],
+                                                  openRolloutPaths: [String: String],
+                                                  codexDir: URL) -> String? {
+        var visited: Set<String> = [sessionID]
+        var current = sessionID
+        for _ in 0..<8 {
+            switch codexThreadInfo(sessionID: current, dbURLs: dbURLs,
+                                   openRolloutPath: openRolloutPaths[current],
+                                   codexDir: codexDir) {
+            case .root:
+                return current
+            case .subagent(let parent):
+                guard let parent, AgentResume.isValidSessionID(parent),
+                      visited.insert(parent).inserted else {
+                    return nil
+                }
+                current = parent
+            case .unmaterialized:
+                return current != sessionID ? current : nil
+            }
+        }
+        return nil
+    }
+
+    private static func readCodexThreadInfoFromSQLite(dbURL: URL,
+                                                      sessionID: String) -> CodexThreadInfo? {
+        guard FileManager.default.fileExists(atPath: dbURL.path) else { return nil }
+        var db: OpaquePointer?
+        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
+        guard sqlite3_open_v2(dbURL.path, &db, flags, nil) == SQLITE_OK, let db else {
+            if let db { sqlite3_close(db) }
+            return nil
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 20)
+
+        var columns: Set<String> = []
+        var pragmaStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "PRAGMA table_info(threads);", -1, &pragmaStmt, nil) == SQLITE_OK,
+           let pragmaStmt {
+            defer { sqlite3_finalize(pragmaStmt) }
+            while sqlite3_step(pragmaStmt) == SQLITE_ROW {
+                if let namePtr = sqlite3_column_text(pragmaStmt, 1) {
+                    columns.insert(String(cString: namePtr))
+                }
+            }
+        }
+        guard columns.contains("id"), columns.contains("source") else { return nil }
+
+        let sql = """
+        SELECT source,
+               \(columns.contains("thread_source") ? "thread_source" : "NULL"),
+               \(columns.contains("attached_thread_parent_id") ? "attached_thread_parent_id" : "NULL"),
+               \(columns.contains("agent_path") ? "agent_path" : "NULL"),
+               \(columns.contains("rollout_path") ? "rollout_path" : "NULL"),
+               \(columns.contains("recency_at_ms") ? "recency_at_ms" : "0"),
+               \(columns.contains("updated_at_ms") ? "updated_at_ms" : "0"),
+               \(columns.contains("updated_at") ? "updated_at" : "0"),
+               \(columns.contains("created_at") ? "created_at" : "0")
+        FROM threads WHERE id = ?1 LIMIT 1;
+        """
+
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return nil
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        guard sqlite3_bind_text(stmt, 1, (sessionID as NSString).utf8String, -1, transient) == SQLITE_OK,
+              sqlite3_step(stmt) == SQLITE_ROW else {
+            return nil
+        }
+
+        func textColumn(_ index: Int32) -> String? {
+            guard sqlite3_column_type(stmt, index) != SQLITE_NULL,
+                  let ptr = sqlite3_column_text(stmt, index) else { return nil }
+            let value = String(cString: ptr)
+            return value.isEmpty ? nil : value
+        }
+        func int64Column(_ index: Int32) -> Int64 {
+            sqlite3_column_type(stmt, index) == SQLITE_NULL ? 0 : sqlite3_column_int64(stmt, index)
+        }
+
+        let sourceRaw = textColumn(0)
+        let threadSource = textColumn(1)
+        let attachedParent = textColumn(2)
+        let agentPath = textColumn(3)
+        let rolloutPath = textColumn(4)
+        let recencyAtMs = int64Column(5)
+        let updatedAtMsCol = int64Column(6)
+        let updatedAtSec = int64Column(7)
+        let createdAtSec = int64Column(8)
+
+        var isSubagent = false
+        var parentThreadID: String?
+
+        if let sourceRaw, sourceRaw.hasPrefix("{"),
+           let data = sourceRaw.data(using: .utf8),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let parsed = parseCodexSourceObject(json)
+            if parsed.isSubagent { isSubagent = true }
+            if let parent = parsed.parentThreadID { parentThreadID = parent }
+        }
+        if threadSource == "subagent" || threadSource == "guardian_review" {
+            isSubagent = true
+        }
+        if let attachedParent, AgentResume.isValidSessionID(attachedParent) {
+            isSubagent = true
+            if parentThreadID == nil { parentThreadID = attachedParent }
+        }
+        if agentPath != nil {
+            isSubagent = true
+        }
+        if isSubagent, parentThreadID == nil, let rolloutPath,
+           case .subagent(let rolloutParent)? = readCodexRolloutSessionMeta(
+               at: URL(fileURLWithPath: rolloutPath), expectedID: sessionID
+           ) {
+            parentThreadID = rolloutParent
+        }
+
+        let validParent = parentThreadID.flatMap { AgentResume.isValidSessionID($0) ? $0 : nil }
+        if isSubagent || validParent != nil {
+            return .subagent(parentThreadID: validParent)
+        }
+        let updatedAtMs = max(max(recencyAtMs, updatedAtMsCol),
+                              max(updatedAtSec * 1000, createdAtSec * 1000))
+        return .root(updatedAtMs: updatedAtMs)
+    }
+
+    private static func parseCodexSourceObject(_ dict: [String: Any]) -> (isSubagent: Bool, parentThreadID: String?) {
+        guard let subagentValue = dict["subagent"], !(subagentValue is NSNull) else {
+            return (false, nil)
+        }
+        var parentID: String?
+        if let subDict = subagentValue as? [String: Any] {
+            if let spawn = subDict["thread_spawn"] as? [String: Any],
+               let raw = spawn["parent_thread_id"] as? String,
+               AgentResume.isValidSessionID(raw) {
+                parentID = raw
+            } else if let raw = subDict["parent_thread_id"] as? String,
+                      AgentResume.isValidSessionID(raw) {
+                parentID = raw
+            }
+        }
+        return (true, parentID)
+    }
+
+    /// Reads only line 1 (`session_meta`) of a Codex rollout JSONL file using chunked reads up to
+    /// 512 KB so multi-megabyte rollouts with large `base_instructions` parse reliably.
+    private static func readCodexRolloutSessionMeta(at url: URL,
+                                                    expectedID: String) -> CodexThreadInfo? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        defer { _ = Darwin.close(fd) }
+
+        let maxLineBytes = 512 * 1024
+        let chunkSize = 64 * 1024
+        var lineData = Data()
+        var buffer = [UInt8](repeating: 0, count: chunkSize)
+
+        while lineData.count < maxLineBytes {
+            let toRead = min(chunkSize, maxLineBytes - lineData.count)
+            let n = Darwin.read(fd, &buffer, toRead)
+            if n <= 0 { break }
+            if let nlIndex = buffer[0..<n].firstIndex(of: 0x0A) {
+                lineData.append(contentsOf: buffer[0..<nlIndex])
+                break
+            }
+            lineData.append(contentsOf: buffer[0..<n])
+        }
+        if lineData.last == 0x0D {
+            lineData.removeLast()
+        }
+        guard !lineData.isEmpty,
+              let root = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+              (root["type"] as? String) == "session_meta",
+              let payload = root["payload"] as? [String: Any] else {
+            return nil
+        }
+
+        var isSubagent = false
+        var parentThreadID: String?
+
+        if let rawParent = payload["parent_thread_id"] as? String,
+           AgentResume.isValidSessionID(rawParent) {
+            isSubagent = true
+            parentThreadID = rawParent
+        }
+        if let sourceDict = payload["source"] as? [String: Any] {
+            let parsed = parseCodexSourceObject(sourceDict)
+            if parsed.isSubagent { isSubagent = true }
+            if parentThreadID == nil, let parent = parsed.parentThreadID {
+                parentThreadID = parent
+            }
+        }
+        if let threadSource = payload["thread_source"] as? String,
+           threadSource == "subagent" || threadSource == "guardian_review" {
+            isSubagent = true
+        }
+        if let agentPath = payload["agent_path"] as? String, !agentPath.isEmpty {
+            isSubagent = true
+        }
+        if isSubagent, parentThreadID == nil,
+           let rootSessionID = payload["session_id"] as? String,
+           rootSessionID != expectedID,
+           AgentResume.isValidSessionID(rootSessionID) {
+            parentThreadID = rootSessionID
+        }
+
+        if isSubagent || parentThreadID != nil {
+            return .subagent(parentThreadID: parentThreadID)
+        }
+        return .root(updatedAtMs: fileModificationTimeMs(url.path))
+    }
+
+    private static func extractCodexRolloutSessionID(path: String, prefixes: [String]) -> String? {
+        guard path.hasSuffix(".jsonl"),
+              prefixes.contains(where: { path.hasPrefix($0) }) else {
+            return nil
+        }
+        let fileName = (path as NSString).lastPathComponent
+        let stem = String(fileName.dropLast(".jsonl".count))
+        if stem.hasPrefix("rollout-") {
+            guard stem.count > 37 else { return nil }
+            let uuidStart = stem.index(stem.endIndex, offsetBy: -36)
+            let dashIndex = stem.index(before: uuidStart)
+            guard stem[dashIndex] == "-" else { return nil }
+            let candidate = String(stem[uuidStart...])
+            return isHyphenatedUUID(candidate) ? candidate : nil
+        }
+        return AgentResume.isValidSessionID(stem) ? stem : nil
+    }
+
+    private static func isHyphenatedUUID(_ text: String) -> Bool {
+        let bytes = Array(text.utf8)
+        guard bytes.count == 36 else { return false }
+        for (i, b) in bytes.enumerated() {
+            if i == 8 || i == 13 || i == 18 || i == 23 {
+                guard b == 0x2D else { return false }
+            } else {
+                let isHex = (0x30...0x39).contains(b) || (0x41...0x46).contains(b) || (0x61...0x66).contains(b)
+                guard isHex else { return false }
+            }
+        }
+        return true
+    }
+
+    private static func findCodexRolloutFile(sessionID: String, codexDir: URL) -> URL? {
+        let exactName = "\(sessionID).jsonl"
+        let rolloutSuffix = "-\(sessionID).jsonl"
+        let searchRoots = [
+            codexDir.appendingPathComponent("sessions", isDirectory: true),
+            codexDir.appendingPathComponent("archived_sessions", isDirectory: true)
+        ]
+        var visited = 0
+        let maxVisited = 5_000
+
+        for root in searchRoots {
+            guard let enumerator = FileManager.default.enumerator(
+                at: root,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                continue
+            }
+            for case let url as URL in enumerator {
+                visited += 1
+                if visited > maxVisited { return nil }
+                let name = url.lastPathComponent
+                if name == exactName || (name.hasPrefix("rollout-") && name.hasSuffix(rolloutSuffix)) {
+                    if (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                        return url
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func fileModificationTimeMs(_ path: String?) -> Int64 {
+        guard let path,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let date = attrs[.modificationDate] as? Date else {
+            return 0
+        }
+        return Int64((date.timeIntervalSince1970 * 1000.0).rounded())
     }
 
     private static func lookupCursorActiveSessionID(pids: [pid_t],

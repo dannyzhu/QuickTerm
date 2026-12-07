@@ -142,6 +142,90 @@ struct ScrollingStrip: Codable {
         return next
     }
 
+    /// Snapshot `pane`'s current column/row position and neighbour anchors before floating it.
+    func captureFloatingOrigin(of pane: PaneView,
+                               defaultWidthFactor: Double) -> FloatingPane.Origin.ScrollingSlot? {
+        guard let (c, r) = position(of: pane) else { return nil }
+        let column = columns[c]
+        let abovePaneID = r > 0 ? column.panes[r - 1].id : nil
+        let belowPaneID = (r + 1 < column.panes.count) ? column.panes[r + 1].id : nil
+        let leftColumn = c > 0 ? columns[c - 1] : nil
+        let rightColumn = (c + 1 < columns.count) ? columns[c + 1] : nil
+        return FloatingPane.Origin.ScrollingSlot(
+            columnID: column.id,
+            columnIndex: c,
+            rowIndex: r,
+            wasStacked: column.panes.count > 1,
+            widthFactor: column.widthFactor,
+            defaultWidthAtCapture: defaultWidthFactor,
+            abovePaneID: abovePaneID,
+            belowPaneID: belowPaneID,
+            leftColumnID: leftColumn?.id,
+            leftPaneID: leftColumn?.panes.first?.id,
+            rightColumnID: rightColumn?.id,
+            rightPaneID: rightColumn?.panes.first?.id
+        )
+    }
+
+    /// Put a previously floated pane back into its original column/row (or nearest surviving
+    /// neighbour slot), preserving custom column widths while adapting default-width columns to
+    /// the current `fallbackWidthFactor`.
+    func restoring(_ pane: PaneView, to slot: FloatingPane.Origin.ScrollingSlot,
+                   fallbackWidthFactor: Double) -> Self {
+        var next = self
+        next.zoomedID = nil
+
+        if slot.wasStacked {
+            let targetColIndex: Int? =
+                next.columns.firstIndex(where: { $0.id == slot.columnID })
+                ?? slot.abovePaneID.flatMap { id in next.columns.firstIndex { col in col.panes.contains { $0.id == id } } }
+                ?? slot.belowPaneID.flatMap { id in next.columns.firstIndex { col in col.panes.contains { $0.id == id } } }
+            if let colIdx = targetColIndex {
+                let panes = next.columns[colIdx].panes
+                let insertRow: Int
+                if let aboveID = slot.abovePaneID,
+                   let aboveIdx = panes.firstIndex(where: { $0.id == aboveID }) {
+                    insertRow = aboveIdx + 1
+                } else if let belowID = slot.belowPaneID,
+                          let belowIdx = panes.firstIndex(where: { $0.id == belowID }) {
+                    insertRow = belowIdx
+                } else {
+                    insertRow = min(max(slot.rowIndex, 0), panes.count)
+                }
+                next.columns[colIdx].panes.insert(pane, at: insertRow)
+                return next
+            }
+        }
+
+        let restoredWidth: Double = {
+            if let capturedDefault = slot.defaultWidthAtCapture,
+               abs(slot.widthFactor - capturedDefault) < 0.001 {
+                return fallbackWidthFactor
+            }
+            return slot.widthFactor > 0 ? slot.widthFactor : fallbackWidthFactor
+        }()
+        var restoredColumn = Column(panes: [pane], widthFactor: restoredWidth)
+        restoredColumn.id = slot.columnID
+
+        let leftIdx: Int? =
+            slot.leftColumnID.flatMap { id in next.columns.firstIndex { $0.id == id } }
+            ?? slot.leftPaneID.flatMap { id in next.columns.firstIndex { col in col.panes.contains { $0.id == id } } }
+        let rightIdx: Int? =
+            slot.rightColumnID.flatMap { id in next.columns.firstIndex { $0.id == id } }
+            ?? slot.rightPaneID.flatMap { id in next.columns.firstIndex { col in col.panes.contains { $0.id == id } } }
+
+        let insertCol: Int
+        if let leftIdx {
+            insertCol = leftIdx + 1
+        } else if let rightIdx {
+            insertCol = rightIdx
+        } else {
+            insertCol = min(max(slot.columnIndex, 0), next.columns.count)
+        }
+        next.columns.insert(restoredColumn, at: min(max(insertCol, 0), next.columns.count))
+        return next
+    }
+
     /// Directional focus target: left/right crosses columns picking the nearest row at the same
     /// height, up/down moves within the column, and neither wraps.
     func focusTarget(from pane: PaneView, direction: Direction) -> PaneView? {

@@ -83,12 +83,14 @@ struct NoticeLocator: NoticeLocating {
     /// a floating pane stays visible while a tile is zoomed.
     private static func isWorkspaceVisible(_ found: Located) -> Bool {
         let model = found.controller.model
+        if model.floating.contains(where: { $0.pane.id == found.pane.id }) {
+            return true
+        }
         guard model.activeIndex == found.workspace,
               model.layouts.indices.contains(found.workspace) else { return false }
         guard let zoomed = ControlStateEncoder.zoomedPaneID(in: model.layouts[found.workspace]),
               zoomed != found.pane.id else { return true }
-        guard model.floatings.indices.contains(found.workspace) else { return false }
-        return model.floatings[found.workspace].contains { $0.pane.id == found.pane.id }
+        return false
     }
 }
 

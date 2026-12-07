@@ -165,7 +165,7 @@ enum WMAction: String, CaseIterable {
         case .toggleLayout: "布局切换（scrolling ⇄ dwindle）"
         case .openSettings: "打开配置文件（QuickTerm + ghostty）"
         case .exitFullscreen: "退出全屏（仅全屏时生效）"
-        case .toggleFloat: "pane 浮动 ⇄ 平铺（⌘拖中间移动、⌘拖四边/四角缩放、⌘右拖调大小）"
+        case .toggleFloat: "pane 跨工作区浮动 ⇄ 归位原工作区原位置（当前屏幕所有工作区常驻；⌘拖中间移动、⌘拖四边/四角缩放、⌘右拖调大小）"
         case .find: "在 pane 内搜索（终端：高亮匹配，回车下一个、⇧回车上一个，循环；浏览器：网页查找）"
         case .agentPicker: "运行中的 Agent 列表（回车跳转并聚焦）"
         }
@@ -242,7 +242,7 @@ enum WMAction: String, CaseIterable {
         case .toggleLayout: "Toggle layout (scrolling <-> dwindle)"
         case .openSettings: "Open the config files (QuickTerm + ghostty)"
         case .exitFullscreen: "Exit fullscreen (only while fullscreen)"
-        case .toggleFloat: "Toggle pane float / tile (Cmd-drag the middle to move, the edges or corners to resize, Cmd-right-drag to resize)"
+        case .toggleFloat: "Toggle pane float across all workspaces on this screen / restore to its original workspace and position (Cmd-drag the middle to move, the edges or corners to resize, Cmd-right-drag to resize)"
         case .find: "Find in the pane (terminal: highlight matches, Return for next, Shift+Return for previous, wrapping; browser: find in page)"
         case .agentPicker: "Running agents picker (Return jumps to and focuses the pane)"
         }

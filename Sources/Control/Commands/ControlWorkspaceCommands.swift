@@ -200,7 +200,7 @@ extension ControlCommandRunner {
         let index = scope.workspace
         try verifyPinned(ctx, controller: controller, workspace: index)
         let victims = controller.model.layouts[index].paneList
-            + controller.model.floatings[index].map(\.pane)
+            + controller.model.floating(forWorkspace: index).map(\.pane)
         let infos = victims.map { paneInfo($0, controller: controller, workspace: index, encoder: ctx.encoder) }
         let changes = victims.isEmpty ? [] : [ControlChange(path(controller, index),
                                                             from: ControlChange.count(victims.count, "pane"),
@@ -229,7 +229,7 @@ extension ControlCommandRunner {
             // Report from the facts: which ones actually closed (an inactive workspace goes
             // through removeFromAnyWorkspace, which is synchronous just the same).
             let remaining = Set((controller.model.layouts[index].paneList
-                                 + controller.model.floatings[index].map(\.pane)).map(\.id))
+                                 + controller.model.floating(forWorkspace: index).map(\.pane)).map(\.id))
             let closed = zip(victims, infos).filter { !remaining.contains($0.0.id) }.map(\.1)
             payload.panes = closed.isEmpty ? nil : closed
         } else {

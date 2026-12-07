@@ -311,3 +311,100 @@ struct ScreenPlacementState: Equatable {
         return (liveDisplay ?? preferred?.display, liveNonFullscreenFrame ?? preferred?.frame)
     }
 }
+
+/// Remembered scrolling `visibleColumns` setting for one physical display.
+struct DisplayColumnPreference: Codable, Equatable {
+    var uuid: String?
+    var name: String?
+    var columns: Int
+
+    init(uuid: String? = nil, name: String? = nil, columns: Int) {
+        self.uuid = (uuid?.isEmpty == false) ? uuid : nil
+        self.name = (name?.isEmpty == false) ? name : nil
+        self.columns = min(max(columns, 1), 6)
+    }
+}
+
+/// Per-display table of most recently configured scrolling column counts.
+/// Lookup prefers exact hardware UUID match, falling back to the most recently updated entry with
+/// the same `localizedName` so reconnecting a monitor on a different port preserves its columns.
+struct DisplayColumnPreferences: Codable, Equatable {
+    static let maxEntries = 32
+    static let userDefaultsKey = "quickterm.displayVisibleColumns"
+
+    private(set) var entries: [DisplayColumnPreference]
+
+    init(entries: [DisplayColumnPreference] = []) {
+        var normalized: [DisplayColumnPreference] = []
+        for entry in entries where entry.uuid != nil || entry.name != nil {
+            let clamped = DisplayColumnPreference(
+                uuid: entry.uuid, name: entry.name, columns: entry.columns)
+            if !normalized.contains(where: { Self.sameSlot($0, clamped) }) {
+                normalized.append(clamped)
+            }
+        }
+        self.entries = Array(normalized.prefix(Self.maxEntries))
+    }
+
+    var isEmpty: Bool { entries.isEmpty }
+
+    private static func sameSlot(_ a: DisplayColumnPreference, _ b: DisplayColumnPreference) -> Bool {
+        if let ua = a.uuid, let ub = b.uuid { return ua == ub }
+        if a.uuid == nil, b.uuid == nil, let na = a.name, let nb = b.name { return na == nb }
+        return false
+    }
+
+    func columns(for display: DisplayRef?) -> Int? {
+        guard let display else { return nil }
+        if let uuid = display.uuid, !uuid.isEmpty,
+           let hit = entries.first(where: { $0.uuid == uuid }) {
+            return hit.columns
+        }
+        if let name = display.name, !name.isEmpty,
+           let hit = entries.first(where: { $0.name == name }) {
+            return hit.columns
+        }
+        return nil
+    }
+
+    @discardableResult
+    mutating func record(columns: Int, for display: DisplayRef?) -> Bool {
+        guard let display else { return false }
+        let candidate = DisplayColumnPreference(
+            uuid: display.uuid, name: display.name, columns: columns)
+        guard candidate.uuid != nil || candidate.name != nil else { return false }
+        let before = entries
+        entries.removeAll { existing in
+            if let u = candidate.uuid {
+                if existing.uuid == u { return true }
+                if existing.uuid == nil, let n = candidate.name, existing.name == n { return true }
+                return false
+            }
+            return existing.uuid == nil && existing.name == candidate.name
+        }
+        entries.insert(candidate, at: 0)
+        if entries.count > Self.maxEntries {
+            entries.removeLast(entries.count - Self.maxEntries)
+        }
+        return entries != before
+    }
+
+    @discardableResult
+    mutating func seedIfUnset(columns: Int, for display: DisplayRef?) -> Bool {
+        guard let display, self.columns(for: display) == nil else { return false }
+        return record(columns: columns, for: display)
+    }
+
+    mutating func mergeArchived(_ archived: [DisplayColumnPreference]) {
+        guard !archived.isEmpty else { return }
+        var combined = DisplayColumnPreferences(entries: archived)
+        for existing in entries
+        where combined.columns(for: DisplayRef(uuid: existing.uuid, name: existing.name)) == nil {
+            combined.entries.append(existing)
+        }
+        if combined.entries.count > Self.maxEntries {
+            combined.entries = Array(combined.entries.prefix(Self.maxEntries))
+        }
+        self = combined
+    }
+}

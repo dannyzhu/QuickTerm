@@ -4,7 +4,7 @@ import AppKit
 /// produced, and the wait queue behind long polling and streaming.
 ///
 /// **Events are derived by subtracting snapshots, not hand-written at each call site.**
-/// `MainWindowController` already carries a set of Combine sinks (layouts / floatings /
+/// `MainWindowController` already carries a set of Combine sinks (layouts / floating /
 /// activeIndex), and the close animation, the focus handover, OSC 7's cwd and browser titles all
 /// have trigger points of their own; if every one of those hand-wrote an
 /// `emit(.paneOpened(...))`, then:
@@ -419,6 +419,8 @@ final class ControlEventBus {
         var title: String
         var activeWorkspace: Int
         var workspaces: [WorkspaceState]
+        /// Structural fingerprint of the screen-wide floating layer (handles + rounded rects).
+        var floatingSignature: String
         var focused: UUID?
         var focusedHandle: String?
         var focusedWorkspace: Int
@@ -444,14 +446,14 @@ final class ControlEventBus {
                     let layout = model.layouts[index]
                     workspaces.append(WorkspaceState(
                         layout: layout.name,
-                        signature: signature(layout, floating: model.floatings[index], closing: closing),
+                        signature: signature(layout, closing: closing),
                         title: model.title(at: index)))
                     for pane in layout.paneList where !closing.contains(pane.id) {
                         out.record(pane, controller: controller, workspace: index)
                     }
-                    for floating in model.floatings[index] where !closing.contains(floating.pane.id) {
-                        out.record(floating.pane, controller: controller, workspace: index)
-                    }
+                }
+                for floating in model.floating where !closing.contains(floating.pane.id) {
+                    out.record(floating.pane, controller: controller, workspace: model.activeIndex)
                 }
                 let focused = controller.focusedPane.flatMap { closing.contains($0.id) ? nil : $0 }
                 out.screens[controller.windowID] = ScreenState(
@@ -459,6 +461,7 @@ final class ControlEventBus {
                     title: controller.window?.title ?? ScreenRegistry.title(forIndex: controller.screenIndex),
                     activeWorkspace: model.activeIndex + 1,
                     workspaces: workspaces,
+                    floatingSignature: floatingSignature(model.floating, closing: closing),
                     focused: focused?.id,
                     focusedHandle: focused.map { ControlHandleRegistry.shared.handle(for: $0) },
                     focusedWorkspace: model.activeIndex + 1)
@@ -482,10 +485,9 @@ final class ControlEventBus {
             paneOrder.append(pane.id)
         }
 
-        /// The structural fingerprint. Column widths and split ratios are rounded to three
-        /// decimals: floating-point noise must not turn into an event
-        static func signature(_ layout: WorkspaceLayout, floating: [FloatingPane],
-                              closing: Set<UUID>) -> String {
+        /// The structural fingerprint of one workspace's tiled layout. Column widths and split
+        /// ratios are rounded to three decimals: floating-point noise must not turn into an event.
+        static func signature(_ layout: WorkspaceLayout, closing: Set<UUID>) -> String {
             func handle(_ pane: PaneView) -> String { ControlHandleRegistry.shared.handle(for: pane) }
             func number(_ value: Double) -> String { String(Int((value * 1000).rounded())) }
             var out = layout.name + "|"
@@ -514,9 +516,17 @@ final class ControlEventBus {
                     out += "|zoom=" + handle(view)
                 }
             }
-            out += "|float=" + floating.filter { !closing.contains($0.pane.id) }
-                .map { handle($0.pane) }.joined(separator: ",")
             return out
+        }
+
+        /// Structural fingerprint of the screen-wide floating layer (handles + rounded rects).
+        static func floatingSignature(_ floating: [FloatingPane], closing: Set<UUID>) -> String {
+            func handle(_ pane: PaneView) -> String { ControlHandleRegistry.shared.handle(for: pane) }
+            func number(_ value: CGFloat) -> String { String(Int((Double(value) * 1000).rounded())) }
+            return floating.filter { !closing.contains($0.pane.id) }.map { item in
+                let r = item.rect
+                return "\(handle(item.pane))@\(number(r.origin.x)),\(number(r.origin.y)),\(number(r.size.width)),\(number(r.size.height))"
+            }.joined(separator: ",")
         }
 
         /// The subtraction. The order is deliberate (opened → structure → metadata → focus →
@@ -549,6 +559,7 @@ final class ControlEventBus {
                         type: .workspaceChanged, screen: now.index, screenID: id.uuidString,
                         workspace: now.activeWorkspace), redactable: false))
                 }
+                var emittedLayoutWorkspaces = Set<Int>()
                 for index in now.workspaces.indices {
                     guard index < before.workspaces.count else { continue }
                     let a = before.workspaces[index]
@@ -570,9 +581,19 @@ final class ControlEventBus {
                             workspace: index + 1, title: b.title ?? ""), redactable: false))
                     }
                     guard a.layout != b.layout || a.signature != b.signature else { continue }
+                    emittedLayoutWorkspaces.insert(index + 1)
                     out.append(Record(event: ControlEvent(
                         type: .layoutChanged, screen: now.index, screenID: id.uuidString,
                         workspace: index + 1, layout: b.layout), redactable: false))
+                }
+                if before.floatingSignature != now.floatingSignature,
+                   !emittedLayoutWorkspaces.contains(now.activeWorkspace) {
+                    let activeLayout = now.workspaces.indices.contains(now.activeWorkspace - 1)
+                        ? now.workspaces[now.activeWorkspace - 1].layout
+                        : nil
+                    out.append(Record(event: ControlEvent(
+                        type: .layoutChanged, screen: now.index, screenID: id.uuidString,
+                        workspace: now.activeWorkspace, layout: activeLayout), redactable: false))
                 }
             }
             // 4) Titles / cwd

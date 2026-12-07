@@ -123,6 +123,11 @@ final class AgentRegistry: NoticeSink {
     /// to a no-op in unit tests; `attach` wires it to `AgentSessionTitle.lookupLaunchSessionID`.
     var launchSessionLookup: (String, [pid_t]) -> String? = { _, _ in nil }
 
+    /// Injectable session-id normalizer `(agentID, sessionID) -> sessionID?`. Defaults to an
+    /// identity pass-through in unit tests; `attach` wires it to
+    /// `AgentSessionTitle.normalizeSessionID`.
+    var sessionIDNormalizer: (String, String) -> String? = { _, sessionID in sessionID }
+
     private var locator: NoticeLocating
     private let center: NoticeCenter
     /// The OSC 7501 records this registry reads (spec decision 10). The shared store in the app;
@@ -187,6 +192,9 @@ final class AgentRegistry: NoticeSink {
         }
         launchSessionLookup = { agent, pids in
             AgentSessionTitle.lookupLaunchSessionID(agent: agent, pids: pids)
+        }
+        sessionIDNormalizer = { agent, sessionID in
+            AgentSessionTitle.normalizeSessionID(agent: agent, sessionID: sessionID)
         }
         if rules.isEmpty {
             install(AgentRulesLoader.load(userDirectory: userRuleDirectory).rules)
@@ -371,6 +379,14 @@ final class AgentRegistry: NoticeSink {
                 )
             if let launchSession, AgentResume.isValidSessionID(launchSession) {
                 current.sessionID = launchSession
+                status = current
+            }
+        }
+        if let rawSession = current.sessionID, !rawSession.isEmpty {
+            let normalized = sessionIDNormalizer(current.agent, rawSession)
+            if normalized != rawSession {
+                current.sessionTitle = nil
+                current.sessionID = normalized.flatMap { AgentResume.isValidSessionID($0) ? $0 : nil }
                 status = current
             }
         }

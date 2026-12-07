@@ -974,4 +974,310 @@ final class AgentSessionTitleTests: XCTestCase {
             )
         )
     }
+
+    private struct CodexThreadSeed {
+        let id: String
+        let source: String
+        let threadSource: String?
+        let agentPath: String?
+        let rolloutPath: String
+        let updatedAt: Int64
+        let updatedAtMs: Int64
+        let recencyAtMs: Int64
+        let attachedParentID: String?
+    }
+
+    private func createCodexStateDB(at homeDir: URL, rows: [CodexThreadSeed]) throws {
+        let codexDir = homeDir.appendingPathComponent(".codex", isDirectory: true)
+        try FileManager.default.createDirectory(at: codexDir, withIntermediateDirectories: true)
+        let dbURL = codexDir.appendingPathComponent("state_5.sqlite")
+
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbURL.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+
+        let createSQL = """
+        CREATE TABLE threads (
+            id TEXT PRIMARY KEY,
+            rollout_path TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            source TEXT NOT NULL DEFAULT 'cli',
+            thread_source TEXT,
+            agent_nickname TEXT,
+            agent_path TEXT,
+            updated_at_ms INTEGER,
+            recency_at_ms INTEGER NOT NULL DEFAULT 0,
+            attached_thread_parent_id TEXT
+        );
+        """
+        XCTAssertEqual(sqlite3_exec(db, createSQL, nil, nil, nil), SQLITE_OK)
+
+        let insertSQL = """
+        INSERT INTO threads
+            (id, rollout_path, created_at, updated_at, source, thread_source, agent_path,
+             updated_at_ms, recency_at_ms, attached_thread_parent_id)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);
+        """
+        var stmt: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(db, insertSQL, -1, &stmt, nil), SQLITE_OK)
+        defer { sqlite3_finalize(stmt) }
+
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        func bindOptionalText(_ index: Int32, _ value: String?) {
+            if let value {
+                sqlite3_bind_text(stmt, index, (value as NSString).utf8String, -1, transient)
+            } else {
+                sqlite3_bind_null(stmt, index)
+            }
+        }
+
+        for row in rows {
+            sqlite3_reset(stmt)
+            sqlite3_bind_text(stmt, 1, (row.id as NSString).utf8String, -1, transient)
+            sqlite3_bind_text(stmt, 2, (row.rolloutPath as NSString).utf8String, -1, transient)
+            sqlite3_bind_int64(stmt, 3, row.updatedAt)
+            sqlite3_bind_int64(stmt, 4, row.updatedAt)
+            sqlite3_bind_text(stmt, 5, (row.source as NSString).utf8String, -1, transient)
+            bindOptionalText(6, row.threadSource)
+            bindOptionalText(7, row.agentPath)
+            sqlite3_bind_int64(stmt, 8, row.updatedAtMs)
+            sqlite3_bind_int64(stmt, 9, row.recencyAtMs)
+            bindOptionalText(10, row.attachedParentID)
+            XCTAssertEqual(sqlite3_step(stmt), SQLITE_DONE)
+        }
+    }
+
+    func testCodexActiveSessionSkipsSubagentLocksAndResolvesRootParent() throws {
+        let rootID = "01a23a53-e04a-7753-9499-fdc1481ca107"
+        let subagentID = "01a23ad3-e925-7de2-a143-cd68ead0817b"
+        let nestedSubagentID = "01a23ae0-1111-7111-8111-111111111111"
+        let reviewID = "01a17b49-650c-7103-baa2-4343164a5d2a"
+        let guardianID = "01a1760a-a7bb-7510-a931-34b232012adb"
+        let unmaterializedID = "01a2464c-7923-76a3-ac88-b1f74d39ef89"
+
+        let depth1Source = """
+        {"subagent":{"thread_spawn":{"parent_thread_id":"\(rootID)","depth":1,"agent_path":"/root/spec","agent_nickname":"Pasteur","agent_role":null}}}
+        """
+        let depth2Source = """
+        {"subagent":{"thread_spawn":{"parent_thread_id":"\(subagentID)","depth":2,"agent_path":"/root/spec/check","agent_nickname":"Curie","agent_role":null}}}
+        """
+        try createCodexStateDB(at: tempHome, rows: [
+            CodexThreadSeed(
+                id: rootID, source: "cli", threadSource: "user", agentPath: nil,
+                rolloutPath: "", updatedAt: 1_796_367_840,
+                updatedAtMs: 1_796_367_840_000, recencyAtMs: 1_796_367_840_000,
+                attachedParentID: nil
+            ),
+            CodexThreadSeed(
+                id: subagentID, source: depth1Source, threadSource: "subagent",
+                agentPath: "/root/spec", rolloutPath: "", updatedAt: 1_796_367_900,
+                updatedAtMs: 1_796_367_900_000, recencyAtMs: 1_796_367_900_000,
+                attachedParentID: nil
+            ),
+            CodexThreadSeed(
+                id: nestedSubagentID, source: depth2Source, threadSource: "subagent",
+                agentPath: "/root/spec/check", rolloutPath: "", updatedAt: 1_796_367_950,
+                updatedAtMs: 1_796_367_950_000, recencyAtMs: 1_796_367_950_000,
+                attachedParentID: nil
+            ),
+            CodexThreadSeed(
+                id: reviewID, source: #"{"subagent":"review"}"#, threadSource: "subagent",
+                agentPath: nil, rolloutPath: "", updatedAt: 1_796_367_960,
+                updatedAtMs: 1_796_367_960_000, recencyAtMs: 1_796_367_960_000,
+                attachedParentID: nil
+            ),
+            CodexThreadSeed(
+                id: guardianID, source: #"{"subagent":{"other":"guardian"}}"#,
+                threadSource: "guardian_review", agentPath: nil, rolloutPath: "",
+                updatedAt: 1_796_367_970, updatedAtMs: 1_796_367_970_000,
+                recencyAtMs: 1_796_367_970_000, attachedParentID: nil
+            )
+        ])
+
+        let locksDir = tempHome.appendingPathComponent(".codex/thread-writer-locks",
+                                                     isDirectory: true)
+        try FileManager.default.createDirectory(at: locksDir, withIntermediateDirectories: true)
+
+        var openFDs: [Int32] = []
+        func closeAllFDs() {
+            for fd in openFDs where fd >= 0 {
+                _ = Darwin.close(fd)
+            }
+            openFDs.removeAll()
+        }
+        defer { closeAllFDs() }
+
+        func openLock(_ id: String) -> Int32 {
+            let url = locksDir.appendingPathComponent("\(id).lock")
+            FileManager.default.createFile(atPath: url.path, contents: Data())
+            let fd = Darwin.open(url.path, O_RDONLY)
+            XCTAssertGreaterThanOrEqual(fd, 0)
+            openFDs.append(fd)
+            return fd
+        }
+
+        // Open root lock first (lower FD), then sub-agent lock second (higher FD).
+        let rootFD = openLock(rootID)
+        let subFD = openLock(subagentID)
+        XCTAssertGreaterThan(subFD, rootFD)
+
+        XCTAssertEqual(
+            AgentSessionTitle.lookupActiveSessionID(agent: "codex", pids: [getpid()],
+                                                    homeDirectory: tempHome),
+            rootID
+        )
+
+        // With only nested depth-2 sub-agent + parentless review locks open, walk two hops to root.
+        closeAllFDs()
+        _ = openLock(nestedSubagentID)
+        _ = openLock(reviewID)
+        XCTAssertEqual(
+            AgentSessionTitle.lookupActiveSessionID(agent: "codex", pids: [getpid()],
+                                                    homeDirectory: tempHome),
+            rootID
+        )
+        closeAllFDs()
+
+        // Normalization & launch-time restoration checks.
+        XCTAssertEqual(
+            AgentSessionTitle.normalizeSessionID(agent: "codex", sessionID: rootID,
+                                                 homeDirectory: tempHome),
+            rootID
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.normalizeSessionID(agent: "codex", sessionID: subagentID,
+                                                 homeDirectory: tempHome),
+            rootID
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.normalizeSessionID(agent: "codex", sessionID: nestedSubagentID,
+                                                 homeDirectory: tempHome),
+            rootID
+        )
+        XCTAssertNil(
+            AgentSessionTitle.normalizeSessionID(agent: "codex", sessionID: reviewID,
+                                                 homeDirectory: tempHome)
+        )
+        XCTAssertNil(
+            AgentSessionTitle.normalizeSessionID(agent: "codex", sessionID: guardianID,
+                                                 homeDirectory: tempHome)
+        )
+        // Live normalization preserves unmaterialized hook IDs; restore sanitization drops them.
+        XCTAssertEqual(
+            AgentSessionTitle.normalizeSessionID(agent: "codex", sessionID: unmaterializedID,
+                                                 homeDirectory: tempHome),
+            unmaterializedID
+        )
+        XCTAssertNil(
+            AgentSessionTitle.sanitizeRestoredSessionID(agent: "codex", sessionID: unmaterializedID,
+                                                        homeDirectory: tempHome)
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.sanitizeRestoredSessionID(agent: "codex", sessionID: subagentID,
+                                                        homeDirectory: tempHome),
+            rootID
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.sanitizeRestoredSessionID(agent: "codex", sessionID: nestedSubagentID,
+                                                        homeDirectory: tempHome),
+            rootID
+        )
+        XCTAssertNil(
+            AgentSessionTitle.sanitizeRestoredSessionID(agent: "codex", sessionID: reviewID,
+                                                        homeDirectory: tempHome)
+        )
+        XCTAssertEqual(
+            AgentSessionTitle.sanitizeRestoredSessionID(agent: "codex", sessionID: rootID,
+                                                        homeDirectory: tempHome),
+            rootID
+        )
+    }
+
+    func testCodexActiveSessionPrefersMaterializedRolloutOverHigherFDUnmaterializedLock() throws {
+        let rootID = "01a23a53-e04a-7753-9499-fdc1481ca107"
+        let subagentID = "01a23ad3-e925-7de2-a143-cd68ead0817b"
+        let startupBlankID = "01a2464c-7923-76a3-ac88-b1f74d39ef89"
+
+        let sessionsDir = tempHome.appendingPathComponent(".codex/sessions/2026/12/03",
+                                                        isDirectory: true)
+        let locksDir = tempHome.appendingPathComponent(".codex/thread-writer-locks",
+                                                     isDirectory: true)
+        try FileManager.default.createDirectory(at: sessionsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: locksDir, withIntermediateDirectories: true)
+
+        // Pad base_instructions beyond 35 KB to verify chunked line-1 session_meta parsing
+        // without SQLite.
+        let largePadding = String(repeating: "a", count: 36_000)
+        let rootRolloutURL = sessionsDir.appendingPathComponent(
+            "rollout-2026-12-03T13-15-05-\(rootID).jsonl"
+        )
+        let rootMeta = """
+        {"timestamp":"2026-12-03T05:16:05.320Z","ordinal":0,"type":"session_meta","payload":{"session_id":"\(rootID)","id":"\(rootID)","source":"cli","thread_source":"user","base_instructions":{"text":"\(largePadding)"}}}
+        {"type":"event_msg","payload":{"text":"hello"}}
+        """
+        try rootMeta.write(to: rootRolloutURL, atomically: true, encoding: .utf8)
+
+        let subRolloutURL = sessionsDir.appendingPathComponent(
+            "rollout-2026-12-03T15-34-56-\(subagentID).jsonl"
+        )
+        let subMeta = """
+        {"timestamp":"2026-12-03T07:34:56.078Z","ordinal":0,"type":"session_meta","payload":{"session_id":"\(rootID)","id":"\(subagentID)","parent_thread_id":"\(rootID)","source":{"subagent":{"thread_spawn":{"parent_thread_id":"\(rootID)","depth":1,"agent_path":"/root/spec","agent_nickname":"Pasteur"}}},"thread_source":"subagent","agent_path":"/root/spec","base_instructions":{"text":"\(largePadding)"}}}
+        """
+        try subMeta.write(to: subRolloutURL, atomically: true, encoding: .utf8)
+
+        var openFDs: [Int32] = []
+        func closeAllFDs() {
+            for fd in openFDs where fd >= 0 {
+                _ = Darwin.close(fd)
+            }
+            openFDs.removeAll()
+        }
+        defer { closeAllFDs() }
+
+        func openFile(_ url: URL) -> Int32 {
+            let fd = Darwin.open(url.path, O_RDONLY)
+            XCTAssertGreaterThanOrEqual(fd, 0)
+            openFDs.append(fd)
+            return fd
+        }
+        func openLock(_ id: String) -> Int32 {
+            let url = locksDir.appendingPathComponent("\(id).lock")
+            FileManager.default.createFile(atPath: url.path, contents: Data())
+            return openFile(url)
+        }
+
+        // Open resumed root rollout + lock FIRST (lower FDs), then open an unmaterialized blank
+        // startup lock and sub-agent lock SECOND (higher FDs).
+        _ = openFile(rootRolloutURL)
+        let rootLockFD = openLock(rootID)
+        let blankLockFD = openLock(startupBlankID)
+        let subLockFD = openLock(subagentID)
+        XCTAssertGreaterThan(blankLockFD, rootLockFD)
+        XCTAssertGreaterThan(subLockFD, blankLockFD)
+
+        XCTAssertEqual(
+            AgentSessionTitle.lookupActiveSessionID(agent: "codex", pids: [getpid()],
+                                                    homeDirectory: tempHome),
+            rootID
+        )
+
+        // Rollout-only sub-agent fallback (no SQLite, only sub-agent rollout + lock open).
+        closeAllFDs()
+        _ = openLock(subagentID)
+        XCTAssertEqual(
+            AgentSessionTitle.lookupActiveSessionID(agent: "codex", pids: [getpid()],
+                                                    homeDirectory: tempHome),
+            rootID
+        )
+
+        // Only an unmaterialized blank startup lock open while `.codex/sessions` exists must not
+        // produce a phantom unresumable UUID.
+        closeAllFDs()
+        _ = openLock(startupBlankID)
+        XCTAssertNil(
+            AgentSessionTitle.lookupActiveSessionID(agent: "codex", pids: [getpid()],
+                                                    homeDirectory: tempHome)
+        )
+    }
 }

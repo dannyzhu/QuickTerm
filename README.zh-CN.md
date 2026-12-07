@@ -117,7 +117,7 @@ xcodebuild -project QuickTerm.xcodeproj -scheme QuickTerm -configuration Debug t
 
 ### 浮动 pane 与 Scratchpad
 
-`Cmd+T` 把焦点 pane 浮起：宽 = 默认列宽 × 75%，高 = 内容区 45%，居中。按住 `⌘` 左键拖动移动（自动置顶），右键拖动调大小。再按 `Cmd+T` 塞回平铺。浮动 pane 可用 `Cmd+Shift+数字` 跨工作区搬家，并随布局一起保存。
+`Cmd+T` 把焦点 pane 在当前屏幕所有工作区常驻浮起：宽 = 默认列宽 × 75%，高 = 内容区 45%，居中。按住 `⌘` 左键拖中间移动（自动置顶），拖四边/四角或右键拖动调大小。再按 `Cmd+T` 自动切回原工作区并放回原来的平铺位置，且随布局一起持久化保存。
 
 `Cmd+S` 唤出 Scratchpad —— 一个跨工作区的全局终端，居中覆盖（70% × 60%），点击外部隐藏。
 

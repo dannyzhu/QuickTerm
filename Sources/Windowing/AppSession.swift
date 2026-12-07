@@ -99,6 +99,8 @@ final class AppSession {
     /// sibling monitors of the same model from impersonating an unplugged one.
     private var settledDisplayUUIDs: Set<String> = DisplayTopology.current().uuids
     private var displayReconfigRegistered = false
+    /// Per-display remembered scrolling `visibleColumns` preferences.
+    var displayColumns = DisplayColumnPreferences()
 
     /// True while a display hot-plug, wake or resolution change is still settling.
     var isScreenReflowPending: Bool { pendingScreenReflow != nil }
@@ -112,6 +114,11 @@ final class AppSession {
         self.updateSheet = UpdateSheet(controller: updates)
         let sessionStore = SessionStore(screens: screens, url: stateURL)
         self.sessionStore = sessionStore
+        if !AppDelegate.isRunningTests, stateURL == nil,
+           let data = UserDefaults.standard.data(forKey: DisplayColumnPreferences.userDefaultsKey),
+           let decoded = try? JSONDecoder().decode([DisplayColumnPreference].self, from: data) {
+            self.displayColumns = DisplayColumnPreferences(entries: decoded)
+        }
         // The key store goes with the directory: a test host never reaches the real keychain
         // unless a test hands it a key store of its own.
         self.restoreStore = stateURL != nil || restoreDirectory != nil || !AppDelegate.isRunningTests
@@ -134,6 +141,9 @@ final class AppSession {
         // in ... }` hop, which would show the sheet a run-loop turn late.
         updates.showSheet = { [weak self] in
             MainActor.assumeIsolated { self?.updateSheet.present() }
+        }
+        sessionStore.displayColumnsProvider = { [weak self] in
+            self?.displayColumns.entries ?? []
         }
     }
 
@@ -243,6 +253,39 @@ final class AppSession {
         }
         settledDisplayUUIDs = topology.uuids
         sessionStore.scheduleSave()
+    }
+
+    // MARK: Per-display visible columns memory
+
+    func displayVisibleColumns(for display: DisplayRef?) -> Int? {
+        displayColumns.columns(for: display)
+    }
+
+    func recordDisplayVisibleColumns(_ columns: Int, for display: DisplayRef?) {
+        guard displayColumns.record(columns: columns, for: display) else { return }
+        persistDisplayColumnsToDefaultsIfNeeded()
+        sessionStore.scheduleSave()
+    }
+
+    func seedDisplayVisibleColumnsIfUnset(_ columns: Int, for display: DisplayRef?) {
+        guard displayColumns.seedIfUnset(columns: columns, for: display) else { return }
+        persistDisplayColumnsToDefaultsIfNeeded()
+        sessionStore.scheduleSave()
+    }
+
+    func restoreDisplayColumnPreferences(_ archived: [DisplayColumnPreference]?) {
+        guard let archived, !archived.isEmpty else { return }
+        displayColumns.mergeArchived(archived)
+        persistDisplayColumnsToDefaultsIfNeeded()
+    }
+
+    private func persistDisplayColumnsToDefaultsIfNeeded() {
+        guard !AppDelegate.isRunningTests,
+              sessionStore.url == SessionStore.defaultURL,
+              let data = try? JSONEncoder().encode(displayColumns.entries) else {
+            return
+        }
+        UserDefaults.standard.set(data, forKey: DisplayColumnPreferences.userDefaultsKey)
     }
 
     // MARK: Layer 4 of the config chain (config.toml, spec §4.7)

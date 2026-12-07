@@ -240,7 +240,7 @@ struct ControlStateEncoder {
         // One shape: the tree, the columns and every pane's rect all come out of this copy
         let layout = Self.pruned(model.layouts[index], closing: closing)
         let handles = layout.paneList.map { ControlHandleRegistry.shared.handle(for: $0) }
-        let floating = model.floatings[index].map(\.pane).filter { !closing.contains($0.id) }
+        let floating = model.floating(forWorkspace: index).map(\.pane).filter { !closing.contains($0.id) }
             .map { ControlHandleRegistry.shared.handle(for: $0) }
 
         var columns: [ControlStatePayload.ColumnInfo]?
@@ -328,7 +328,7 @@ struct ControlStateEncoder {
         var size = ControlStatePayload.PaneInfo.PaneSize(rect: [])
 
         if float {
-            guard let item = controller.model.floatings[workspace].first(where: { $0.pane === pane })
+            guard let item = controller.model.floating.first(where: { $0.pane === pane })
             else { return nil }
             size.rect = ControlGeometry.rect(item.rect)
         } else {
@@ -394,7 +394,7 @@ struct ControlStateEncoder {
                                     at: positions[pane.id], float: false,
                                     zoomed: workspaceInfo.zoom == ControlHandleRegistry.shared.handle(for: pane)))
             }
-            for floating in model.floatings[index] where !model.closingPanes.contains(floating.pane.id) {
+            for floating in model.floating(forWorkspace: index) where !model.closingPanes.contains(floating.pane.id) {
                 out.append(paneInfo(floating.pane, controller: controller, workspace: index,
                                     at: nil, float: true, zoomed: false))
             }

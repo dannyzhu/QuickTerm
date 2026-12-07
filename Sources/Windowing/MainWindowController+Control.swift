@@ -18,7 +18,7 @@ import AppKit
 extension MainWindowController {
     // MARK: Snapshots (for undo)
 
-    /// A complete layout snapshot of one screen. `layouts` and `floatings` are value types, so
+    /// A complete layout snapshot of one screen. `layouts` and `floating` are value types, so
     /// capturing them is a complete copy of the old state - reconstructing an undo operation by
     /// operation will sooner or later miss something that was cleared as a side effect, like the
     /// zoom or a column width.
@@ -26,7 +26,7 @@ extension MainWindowController {
     struct ControlSnapshot {
         weak var controller: MainWindowController?
         var layouts: [WorkspaceLayout]
-        var floatings: [[FloatingPane]]
+        var floating: [FloatingPane]
         var activeIndex: Int
         /// Per-workspace names: restored together with the whole layout, otherwise Cmd+Z on a
         /// rename does nothing at all.
@@ -43,7 +43,7 @@ extension MainWindowController {
         /// The set of panes the snapshot itself holds (the set that should exist after an undo)
         var snapshotPaneIDs: Set<UUID> {
             Set(layouts.flatMap { $0.paneList.map(\.id) }
-                + floatings.flatMap { $0.map(\.pane.id) })
+                + floating.map(\.pane.id))
         }
 
         /// Undoing this step also closes panes (undoing a `pane new` is exactly this case)
@@ -77,7 +77,7 @@ extension MainWindowController {
             // Simply having them vanish from `layouts` leaks a terminal.
             let keep = snapshotPaneIDs
             for pane in controller.model.layouts.flatMap(\.paneList)
-                + controller.model.floatings.flatMap({ $0.map(\.pane) })
+                + controller.model.floating.map(\.pane)
             where !keep.contains(pane.id) {
                 controller.removeFromAnyWorkspace(pane)
             }
@@ -86,11 +86,11 @@ extension MainWindowController {
             // wipe the column widths.
             controller.setVisibleColumns(visibleColumns, persist: false)
             controller.model.layouts = layouts
-            controller.model.floatings = floatings
+            controller.model.floating = floating
             controller.model.titles = titles
             controller.model.activeIndex = min(max(activeIndex, 0), max(layouts.count - 1, 0))
             if let focus = controller.model.layouts[controller.model.activeIndex].paneList.first
-                ?? controller.model.floatings[controller.model.activeIndex].first?.pane {
+                ?? controller.model.floating.first?.pane {
                 controller.requestFocus(to: focus)
             }
             return true
@@ -101,11 +101,11 @@ extension MainWindowController {
     /// layout snapshot)
     func controlLivePaneIDs() -> Set<UUID> {
         Set(model.layouts.flatMap { $0.paneList.map(\.id) }
-            + model.floatings.flatMap { $0.map(\.pane.id) })
+            + model.floating.map(\.pane.id))
     }
 
     func controlSnapshot() -> ControlSnapshot {
-        ControlSnapshot(controller: self, layouts: model.layouts, floatings: model.floatings,
+        ControlSnapshot(controller: self, layouts: model.layouts, floating: model.floating,
                         activeIndex: model.activeIndex, titles: model.titles,
                         visibleColumns: visibleColumns)
     }
@@ -123,11 +123,11 @@ extension MainWindowController {
     @discardableResult
     func controlDetach(_ pane: PaneView) -> Bool {
         flushPendingCloses()
+        if let index = model.floating.firstIndex(where: { $0.pane === pane }) {
+            model.floating.remove(at: index)
+            return true
+        }
         for i in model.layouts.indices {
-            if let index = model.floatings[i].firstIndex(where: { $0.pane === pane }) {
-                model.floatings[i].remove(at: index)
-                return true
-            }
             switch model.layouts[i] {
             case .dwindle(let tree):
                 if let node = tree.root?.node(view: pane) {
@@ -249,9 +249,8 @@ extension MainWindowController {
         }
     }
 
-    func controlIsFloating(_ pane: PaneView, workspace: Int) -> Bool {
-        guard model.floatings.indices.contains(workspace) else { return false }
-        return model.floatings[workspace].contains { $0.pane === pane }
+    func controlIsFloating(_ pane: PaneView, workspace: Int = 0) -> Bool {
+        model.floating.contains { $0.pane === pane }
     }
 
     /// scrolling: the width factor of the column this pane is in (nil under dwindle)
@@ -487,19 +486,24 @@ extension MainWindowController {
         // The source workspace has to be recorded **before** the detach: a rollback must put the
         // pane back into the one it came from, not into "whatever is active right now" - moving it
         // out of an inactive workspace and then rolling back would relocate it somewhere else.
+        let wasFloating = model.floating.first { $0.pane === pane }
         let sourceWorkspace = model.layouts.indices.first { index in
             model.layouts[index].paneList.contains { $0 === pane }
-                || model.floatings[index].contains { $0.pane === pane }
         } ?? model.activeIndex
         let successor = model.layouts[sourceWorkspace].paneList.first { $0 !== pane }
-            ?? model.floatings[sourceWorkspace].map(\.pane).first { $0 !== pane }
+            ?? model.floating.map(\.pane).first { $0 !== pane }
         let session = controlTakeFileManagerSession(pane)
         guard controlDetach(pane) else { return false }
         guard target.controlInsert(pane, workspace: workspace, anchor: anchor, zone: zone,
                                    focus: follow) else {
             // If it will not go in, put it back where it was: never leave a pane somewhere no
             // workspace references it, which is a leaked terminal.
-            controlInsert(pane, workspace: sourceWorkspace, anchor: nil, zone: nil, focus: wasFocused)
+            if let wasFloating {
+                model.floating.append(wasFloating)
+                if wasFocused { requestFocus(to: pane) }
+            } else {
+                controlInsert(pane, workspace: sourceWorkspace, anchor: nil, zone: nil, focus: wasFocused)
+            }
             if let session { registerFileManagerSession(pane, session) }
             return false
         }
@@ -520,7 +524,7 @@ extension MainWindowController {
     func controlClearWorkspace(_ index: Int, confirmIfNeeded: Bool) -> [PaneView] {
         flushPendingCloses()
         guard model.layouts.indices.contains(index) else { return [] }
-        let victims = model.layouts[index].paneList + model.floatings[index].map(\.pane)
+        let victims = model.layouts[index].paneList + model.floating(forWorkspace: index).map(\.pane)
         for pane in victims {
             if index == model.activeIndex {
                 closePane(pane, confirmIfNeeded: confirmIfNeeded, animated: false)

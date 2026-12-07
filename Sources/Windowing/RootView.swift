@@ -7,8 +7,8 @@ final class WorkspaceModel: ObservableObject {
     static let workspaceCount = 5
 
     @Published var layouts: [WorkspaceLayout]
-    /// Per-workspace floating layer (indexed in parallel with `layouts`; spec v7)
-    @Published var floatings: [[FloatingPane]]
+    /// Screen-wide floating layer rendered above every workspace at fixed normalized rects.
+    @Published var floating: [FloatingPane]
     /// Per-workspace name (indexed in parallel with `layouts`; nil = never named).
     ///
     /// The name belongs to the **slot**, not to the panes inside it: `workspace clear`, closing the
@@ -31,7 +31,7 @@ final class WorkspaceModel: ObservableObject {
 
     init() {
         layouts = (0..<Self.workspaceCount).map { _ in .empty }
-        floatings = Array(repeating: [], count: Self.workspaceCount)
+        floating = []
         titles = Array(repeating: nil, count: Self.workspaceCount)
     }
 
@@ -41,21 +41,21 @@ final class WorkspaceModel: ObservableObject {
         set { layouts[activeIndex] = newValue }
     }
 
-    /// The active workspace's floating layer
-    var floating: [FloatingPane] {
-        get { floatings[activeIndex] }
-        set { floatings[activeIndex] = newValue }
+    /// Floating panes attributed to `index` for workspace-scoped queries (control plane, agent list):
+    /// floating panes belong to the screen, so they attach once to `activeIndex`.
+    func floating(forWorkspace index: Int) -> [FloatingPane] {
+        index == activeIndex ? floating : []
     }
 
     /// Every pane across every workspace (used by theme reloads and to look a pane up by id)
     var allPanes: [PaneView] {
         layouts.flatMap(\.paneList)
-            + floatings.flatMap { $0.map(\.pane) }
+            + floating.map(\.pane)
             + (scratchpadSurface.map { [$0] } ?? [])
     }
 
     var allEmpty: Bool {
-        layouts.allSatisfy(\.isEmpty) && floatings.allSatisfy(\.isEmpty)
+        layouts.allSatisfy(\.isEmpty) && floating.isEmpty
     }
 
     func switchTo(_ index: Int) {
@@ -65,7 +65,7 @@ final class WorkspaceModel: ObservableObject {
 
     func isEmpty(_ index: Int) -> Bool {
         guard layouts.indices.contains(index) else { return true }
-        return layouts[index].isEmpty && floatings[index].isEmpty
+        return layouts[index].isEmpty
     }
 
     // MARK: Workspace names
@@ -190,12 +190,10 @@ final class WorkspaceModel: ObservableObject {
         let target = min(max(n, 1), 10)
         if target > layouts.count {
             layouts.append(contentsOf: (layouts.count..<target).map { _ in WorkspaceLayout.empty })
-            floatings.append(contentsOf: Array(repeating: [], count: target - floatings.count))
         } else if target < layouts.count {
             let lastNonEmpty = (0..<layouts.count).last { !isEmpty($0) }.map { $0 + 1 } ?? 0
             let safeTarget = max(target, lastNonEmpty)
             layouts.removeLast(layouts.count - safeTarget)
-            floatings.removeLast(floatings.count - safeTarget)
         }
         activeIndex = min(activeIndex, layouts.count - 1)
     }
@@ -349,13 +347,20 @@ struct RootView: View {
                 }
 
                 if model.activePanel != nil {
-                    Color.black.opacity(model.activePanel == .themes ? 0.16 : 0.25)
-                        .onTapGesture { onPanelDismiss() }
-                    if model.activePanel == .themes {
-                        ThemeCarouselView(model: model, onSelect: onThemeSelect)
-                    } else {
-                        OverlayPanelView(model: model, onChoose: onPanelChoose)
-                            .padding(40)
+                    GeometryReader { geo in
+                        ZStack {
+                            Color.black.opacity(model.activePanel == .themes ? 0.16 : 0.25)
+                                .onTapGesture { onPanelDismiss() }
+                            if model.activePanel == .themes {
+                                ThemeCarouselView(model: model, onSelect: onThemeSelect)
+                            } else {
+                                OverlayPanelView(model: model, availableHeight: geo.size.height,
+                                                 onChoose: onPanelChoose)
+                                    .padding(.horizontal, 40)
+                                    .padding(.vertical, model.activePanel == .agents ? 0 : 40)
+                            }
+                        }
+                        .frame(width: geo.size.width, height: geo.size.height)
                     }
                 }
             }

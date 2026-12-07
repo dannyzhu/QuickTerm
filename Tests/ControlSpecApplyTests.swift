@@ -95,7 +95,7 @@ final class ControlSpecApplyTests: XCTestCase {
     private func panes(_ workspace: Int) throws -> [PaneView] {
         let controller = try harness.controller
         return controller.model.layouts[workspace].paneList
-            + controller.model.floatings[workspace].map(\.pane)
+            + controller.model.floating(forWorkspace: workspace).map(\.pane)
     }
 
     private func handle(_ pane: PaneView) -> String { ControlHandleRegistry.shared.handle(for: pane) }

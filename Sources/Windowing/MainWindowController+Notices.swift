@@ -25,10 +25,13 @@ extension MainWindowController {
     /// app - it records the intent, waits for the mount and verifies after the layout animation -
     /// and a notice click is not special enough to deserve its own.
     func reveal(_ pane: PaneView, in workspace: Int) {
-        guard model.layouts.indices.contains(workspace) else { return }
         flushPendingCloses()
-        if model.activeIndex != workspace { switchWorkspace(workspace) }
-        if zoomHides(pane, in: workspace) { clearZoom() }
+        let isFloating = model.floating.contains { $0.pane.id == pane.id }
+        if !isFloating {
+            guard model.layouts.indices.contains(workspace) else { return }
+            if model.activeIndex != workspace { switchWorkspace(workspace) }
+            if zoomHides(pane, in: workspace) { clearZoom() }
+        }
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         requestFocus(to: pane)
@@ -41,9 +44,9 @@ extension MainWindowController {
     /// user's screen for nothing. Same reading as `NoticeLocator.activity`'s `workspaceVisible`,
     /// deliberately - "can the user see it" has to mean one thing in this app.
     private func zoomHides(_ pane: PaneView, in workspace: Int) -> Bool {
+        guard !model.floating.contains(where: { $0.pane.id == pane.id }) else { return false }
         guard let zoomed = ControlStateEncoder.zoomedPaneID(in: model.layouts[workspace]),
               zoomed != pane.id else { return false }
-        guard model.floatings.indices.contains(workspace) else { return true }
-        return !model.floatings[workspace].contains { $0.pane.id == pane.id }
+        return true
     }
 }

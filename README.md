@@ -120,7 +120,7 @@ Switching layouts keeps every pane in order (columns become right-splits, stacks
 
 ### Floating panes and Scratchpad
 
-`Cmd+T` floats the focused pane at 75% of the default column width × 45% of the content height, centred. Hold `⌘` and drag with the left button to move (it comes to the front), right button to resize. Press `Cmd+T` again to tile it back. Floating panes move between workspaces with `Cmd+Shift+N` and are saved with the layout.
+`Cmd+T` floats the focused pane across every workspace on that screen at 75% of the default column width × 45% of the content height, centred. Hold `⌘` and drag with the left button to move (it comes to the front) or drag edges/corners (or right-drag) to resize. Press `Cmd+T` again to return it to its original workspace and tiled slot, and layouts save floating panes across restarts.
 
 `Cmd+S` opens the Scratchpad — one global terminal that overlays any workspace (70% × 60%, centred). Click outside to hide it.
 

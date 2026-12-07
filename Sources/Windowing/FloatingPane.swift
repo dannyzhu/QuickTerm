@@ -7,26 +7,32 @@ import AppKit
 struct FloatingPane: Codable, Identifiable {
     var pane: PaneView
     var rect: CGRect
+    /// Original tiled workspace and slot captured on float so unfloating (`Cmd+T`) can put the
+    /// pane back where it came from.
+    var origin: Origin?
 
     var id: UUID { pane.id }
 
-    init(pane: PaneView, rect: CGRect) {
+    init(pane: PaneView, rect: CGRect, origin: Origin? = nil) {
         self.pane = pane
         self.rect = rect
+        self.origin = origin
     }
 
-    private enum CodingKeys: String, CodingKey { case pane, rect }
+    private enum CodingKeys: String, CodingKey { case pane, rect, origin }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         pane = try PaneView.decodePane(from: c.superDecoder(forKey: .pane))
         rect = try c.decode(CGRect.self, forKey: .rect)
+        origin = try c.decodeIfPresent(Origin.self, forKey: .origin)
     }
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try pane.encodePane(to: c.superEncoder(forKey: .pane))
         try c.encode(rect, forKey: .rect)
+        try c.encodeIfPresent(origin, forKey: .origin)
     }
 
     /// Default geometry when a pane floats up (Omarchy-style togglefloating: fixed size, centered):
@@ -106,5 +112,40 @@ extension FloatingPane {
         var next = self
         next.rect = r
         return next
+    }
+}
+
+extension FloatingPane {
+    /// Tiled origin recorded when a pane enters the floating layer so unfloating (`Cmd+T`)
+    /// returns it to its original workspace and tiled slot.
+    struct Origin: Codable, Equatable {
+        struct ScrollingSlot: Codable, Equatable {
+            var columnID: UUID
+            var columnIndex: Int
+            var rowIndex: Int
+            var wasStacked: Bool
+            var widthFactor: Double
+            var defaultWidthAtCapture: Double?
+            var abovePaneID: UUID?
+            var belowPaneID: UUID?
+            var leftColumnID: UUID?
+            var leftPaneID: UUID?
+            var rightColumnID: UUID?
+            var rightPaneID: UUID?
+        }
+
+        struct DwindleSlot: Codable, Equatable {
+            /// True when the pane was the lone root leaf of the tree before floating.
+            var wasLoneRoot: Bool
+            var direction: SplitTree<PaneView>.Direction?
+            var ratio: Double?
+            var wasLeft: Bool?
+            /// Leaf IDs that were in the sibling subtree of the pane's parent split.
+            var siblingLeafIDs: [UUID]
+        }
+
+        var workspaceIndex: Int
+        var scrolling: ScrollingSlot?
+        var dwindle: DwindleSlot?
     }
 }

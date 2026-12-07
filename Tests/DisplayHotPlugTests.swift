@@ -646,4 +646,213 @@ final class DisplayHotPlugTests: XCTestCase {
         XCTAssertEqual(second.window?.frame, pinnedFrameOnA)
         XCTAssertEqual(second.placementState.preferred?.display.uuid, displayA.uuid)
     }
+
+    // MARK: 9. Per-display remembered visibleColumns
+
+    func testDisplayColumnPreferencesMatchesUUIDFirstThenNameFallback() throws {
+        var prefs = DisplayColumnPreferences()
+        let laptop = DisplayRef(uuid: "UUID-LAPTOP", name: "Built-in Retina Display")
+        let ultrawide = DisplayRef(uuid: "UUID-WIDE-1", name: "LG UltraWide")
+        let ultrawideOtherPort = DisplayRef(uuid: "UUID-WIDE-2", name: "LG UltraWide")
+        let dellLeft = DisplayRef(uuid: "UUID-DELL-1", name: "DELL U2723QE")
+        let dellRight = DisplayRef(uuid: "UUID-DELL-2", name: "DELL U2723QE")
+
+        XCTAssertNil(prefs.columns(for: laptop))
+        XCTAssertTrue(prefs.record(columns: 2, for: laptop))
+        XCTAssertTrue(prefs.record(columns: 3, for: ultrawide))
+        XCTAssertEqual(prefs.columns(for: laptop), 2)
+        XCTAssertEqual(prefs.columns(for: ultrawide), 3)
+
+        // Same monitor plugged into a different port (new UUID, same localizedName) falls back to name.
+        XCTAssertEqual(prefs.columns(for: ultrawideOtherPort), 3)
+
+        // seedIfUnset must not clobber an existing preference (by UUID or name fallback).
+        XCTAssertFalse(prefs.seedIfUnset(columns: 4, for: ultrawide))
+        XCTAssertFalse(prefs.seedIfUnset(columns: 2, for: ultrawideOtherPort))
+        XCTAssertEqual(prefs.columns(for: ultrawide), 3)
+
+        // Two identical-model displays with distinct UUIDs keep independent column counts.
+        XCTAssertTrue(prefs.record(columns: 2, for: dellLeft))
+        XCTAssertTrue(prefs.record(columns: 4, for: dellRight))
+        XCTAssertEqual(prefs.columns(for: dellLeft), 2)
+        XCTAssertEqual(prefs.columns(for: dellRight), 4)
+
+        // Out-of-range values clamp to 1...6.
+        XCTAssertTrue(prefs.record(columns: 9, for: ultrawide))
+        XCTAssertEqual(prefs.columns(for: ultrawide), 6)
+        XCTAssertTrue(prefs.record(columns: 0, for: ultrawide))
+        XCTAssertEqual(prefs.columns(for: ultrawide), 1)
+        XCTAssertTrue(prefs.record(columns: 3, for: ultrawide))
+
+        // Codable round-trip and mergeArchived.
+        let encoded = try JSONEncoder().encode(prefs.entries)
+        let decoded = try JSONDecoder().decode([DisplayColumnPreference].self, from: encoded)
+        var merged = DisplayColumnPreferences()
+        merged.record(columns: 5, for: DisplayRef(uuid: "UUID-LOCAL-ONLY", name: "Local"))
+        merged.mergeArchived(decoded)
+        XCTAssertEqual(merged.columns(for: laptop), 2)
+        XCTAssertEqual(merged.columns(for: ultrawide), 3)
+        XCTAssertEqual(merged.columns(for: dellLeft), 2)
+        XCTAssertEqual(merged.columns(for: dellRight), 4)
+        XCTAssertEqual(merged.columns(for: DisplayRef(uuid: "UUID-LOCAL-ONLY", name: "Local")), 5)
+    }
+
+    func testUnplugAndReplugAutomaticallySwitchesVisibleColumnsPerDisplay() throws {
+        let app = try self.app
+        let session = try XCTUnwrap(app.session)
+        let primary = try XCTUnwrap(app.screens.primary)
+        let (displayA, displayB) = try simulatedDisplayPair()
+
+        let previousDisplayColumns = session.displayColumns
+        let previousDefaultColumns = UserDefaults.standard.object(forKey: "quickterm.visibleColumns")
+        var connected = [displayA, displayB]
+        session.displayTopologyOverride = { DisplayTopology(displays: connected, main: displayA) }
+        session.displayColumns = DisplayColumnPreferences()
+        session.syncDisplayBaseline()
+
+        let second = app.newScreen(on: NSScreen.main)
+        spin()
+        defer {
+            session.displayTopologyOverride = nil
+            session.displayColumns = previousDisplayColumns
+            if let previousDefaultColumns {
+                UserDefaults.standard.set(previousDefaultColumns, forKey: "quickterm.visibleColumns")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "quickterm.visibleColumns")
+            }
+            session.syncDisplayBaseline()
+            if app.controllers.contains(where: { $0 === second }) { app.closeScreen(second) }
+            primary.window?.makeKeyAndOrderFront(nil)
+            spin()
+        }
+
+        // Start on Display A (laptop) at 2 columns, then move to Display B (ultrawide) and set 3.
+        second.move(to: displayA)
+        second.setVisibleColumns(2)
+        second.move(to: displayB)
+        second.setVisibleColumns(3)
+        XCTAssertEqual(second.visibleColumns, 3)
+        XCTAssertEqual(session.displayVisibleColumns(for: displayA.displayRef), 2)
+        XCTAssertEqual(session.displayVisibleColumns(for: displayB.displayRef), 3)
+
+        // Unplug Display B -> Screen evacuates onto Display A and automatically switches to 2 columns.
+        connected = [displayA]
+        session.reflowScreens()
+        XCTAssertTrue(second.placementState.isDisplaced)
+        XCTAssertEqual(second.visibleColumns, 2,
+                       "evacuating onto laptop display must switch to laptop's remembered 2 columns")
+        XCTAssertEqual(second.model.visibleColumnsDisplay, 2)
+        if case .scrolling(let strip) = second.model.layout {
+            XCTAssertEqual(strip.columns.first?.widthFactor ?? 0,
+                           ScrollingStrip.factor(forVisibleColumns: 2), accuracy: 0.001)
+        }
+
+        // Changing columns while displaced on Display A updates Display A only, never Display B.
+        second.setVisibleColumns(1)
+        XCTAssertEqual(session.displayVisibleColumns(for: displayA.displayRef), 1)
+        XCTAssertEqual(session.displayVisibleColumns(for: displayB.displayRef), 3)
+
+        // Replug Display B -> Screen returns to Display B and automatically restores 3 columns.
+        connected = [displayA, displayB]
+        session.reflowScreens()
+        XCTAssertFalse(second.placementState.isDisplaced)
+        XCTAssertEqual(second.visibleColumns, 3,
+                       "returning to ultrawide display must restore its remembered 3 columns")
+        XCTAssertEqual(second.model.visibleColumnsDisplay, 3)
+        if case .scrolling(let strip) = second.model.layout {
+            XCTAssertEqual(strip.columns.first?.widthFactor ?? 0,
+                           ScrollingStrip.factor(forVisibleColumns: 3), accuracy: 0.001)
+        }
+
+        // Unplug again -> automatically switches to Display A's latest 1-column preference.
+        connected = [displayA]
+        session.reflowScreens()
+        XCTAssertEqual(second.visibleColumns, 1)
+    }
+
+    func testMovingScreenAndDisplacedRestoreAdoptTargetDisplayVisibleColumns() throws {
+        let app = try self.app
+        let session = try XCTUnwrap(app.session)
+        let primary = try XCTUnwrap(app.screens.primary)
+        let (displayA, displayB) = try simulatedDisplayPair()
+
+        let previousDisplayColumns = session.displayColumns
+        let previousDefaultColumns = UserDefaults.standard.object(forKey: "quickterm.visibleColumns")
+        var connected = [displayA, displayB]
+        session.displayTopologyOverride = { DisplayTopology(displays: connected, main: displayA) }
+        session.displayColumns = DisplayColumnPreferences()
+        session.syncDisplayBaseline()
+
+        let second = app.newScreen(on: NSScreen.main)
+        spin()
+        var restoredControllers: [MainWindowController] = []
+        defer {
+            session.displayTopologyOverride = nil
+            session.displayColumns = previousDisplayColumns
+            if let previousDefaultColumns {
+                UserDefaults.standard.set(previousDefaultColumns, forKey: "quickterm.visibleColumns")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "quickterm.visibleColumns")
+            }
+            session.syncDisplayBaseline()
+            for controller in [second] + restoredControllers
+            where app.controllers.contains(where: { $0 === controller }) {
+                app.closeScreen(controller)
+            }
+            primary.window?.makeKeyAndOrderFront(nil)
+            spin()
+        }
+
+        // Record Display A = 2 and Display B = 3.
+        second.move(to: displayA)
+        second.setVisibleColumns(2)
+        second.move(to: displayB)
+        second.setVisibleColumns(3)
+
+        // Moving explicitly between displays switches visibleColumns automatically in both directions.
+        second.move(to: displayA)
+        XCTAssertEqual(second.visibleColumns, 2)
+        second.move(to: displayB)
+        XCTAssertEqual(second.visibleColumns, 3)
+
+        // Unplug Display B -> screen evacuates to Display A (2 cols), yet archiving preserves
+        // Display B's home visibleColumns (3) and PersistedState carries both display preferences.
+        connected = [displayA]
+        session.reflowScreens()
+        XCTAssertEqual(second.visibleColumns, 2)
+
+        let snapshot = second.windowState()
+        XCTAssertEqual(snapshot.display?.uuid, displayB.uuid)
+        XCTAssertEqual(snapshot.visibleColumns, 3)
+
+        let url = try tempStateURL()
+        let registry = ScreenRegistry()
+        registries.append(registry)
+        let store = SessionStore(screens: registry, url: url)
+        store.snapshotOverride = {
+            PersistedState(
+                windows: [snapshot],
+                keyWindowID: snapshot.id,
+                displayVisibleColumns: session.displayColumns.entries)
+        }
+        store.saveNow()
+
+        // Simulate a fresh launch while Display B is still unplugged (clear in-memory prefs first).
+        let reloaded = try XCTUnwrap(store.load())
+        XCTAssertEqual(reloaded.displayVisibleColumns?.count, 2)
+        session.displayColumns = DisplayColumnPreferences()
+
+        restoredControllers = app.restoreSession(from: reloaded)
+        spin()
+        let restored = try XCTUnwrap(restoredControllers.first)
+        XCTAssertTrue(restored.placementState.isDisplaced)
+        XCTAssertEqual(restored.visibleColumns, 2,
+                       "restoring displaced onto Display A must immediately use Display A's 2 columns")
+
+        // Plug Display B in later -> returns to Display B and restores 3 columns automatically.
+        connected = [displayA, displayB]
+        session.reflowScreens()
+        XCTAssertFalse(restored.placementState.isDisplaced)
+        XCTAssertEqual(restored.visibleColumns, 3)
+    }
 }

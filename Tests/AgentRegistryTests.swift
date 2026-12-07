@@ -1691,5 +1691,53 @@ final class AgentRegistryTests: XCTestCase {
         XCTAssertEqual(pane.view.agentStatus?.state, .idle)
         XCTAssertEqual(pane.view.agentStatus?.sessionTitle, "Quickterm Theme Switcher Redesign")
     }
+
+    func testSessionIDNormalizerRewritesCodexSubagentHookToParentSession() throws {
+        let codexRule = """
+        id = "codex"
+        name = "Codex"
+        process = ["codex"]
+
+        [fields]
+        session = "$.session_id"
+
+        [hooks]
+        SessionStart     = "session"
+        UserPromptSubmit = "session"
+        """
+        registry.reloadRulesForTesting([try AgentRules.parse(codexRule)])
+        registry.settings.enabled = ["codex"]
+
+        let parentID = "01a23a53-e04a-7753-9499-fdc1481ca107"
+        let subagentID = "01a23ad3-e925-7de2-a143-cd68ead0817b"
+
+        registry.sessionIDNormalizer = { agent, sessionID in
+            if agent == "codex", sessionID == subagentID { return parentID }
+            return sessionID
+        }
+        registry.sessionTitleLookup = { agent, sessionID in
+            agent == "codex" && sessionID == parentID ? "Parent Codex Session" : nil
+        }
+
+        let pane = try addPane()
+        let payload = AgentEventPayload(hookEventName: "SessionStart", sessionID: subagentID)
+        registry.apply(.hook(agent: "codex", payload: payload), pane: pane.id)
+
+        XCTAssertEqual(registry.status(pane: pane.id)?.sessionID, parentID)
+        XCTAssertEqual(registry.status(pane: pane.id)?.sessionTitle, "Parent Codex Session")
+
+        // A parentless sub-agent normalizes to nil and clears the stale session ID & title.
+        let orphanSubagentID = "01a17b49-650c-7103-baa2-4343164a5d2a"
+        registry.sessionIDNormalizer = { agent, sessionID in
+            if agent == "codex", sessionID == orphanSubagentID { return nil }
+            return sessionID
+        }
+        let orphanPayload = AgentEventPayload(hookEventName: "UserPromptSubmit",
+                                              sessionID: orphanSubagentID)
+        registry.apply(.hook(agent: "codex", payload: orphanPayload), pane: pane.id)
+
+        XCTAssertNil(registry.status(pane: pane.id)?.sessionID)
+        XCTAssertNil(registry.status(pane: pane.id)?.sessionTitle)
+    }
 }
 

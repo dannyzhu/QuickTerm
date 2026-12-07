@@ -225,11 +225,25 @@ extension ControlCommandRunner {
                 skipped.append("display / frame on screen \(controller.screenIndex + 1) "
                                + "(spec apply does not move windows)")
             }
-            for (i, workspace) in (spec.workspaces ?? []).enumerated() {
-                let index = (workspace.index ?? (i + 1)) - 1
-                let applier = SpecApplier(controller: controller, workspace: index,
-                                          spec: workspace, mode: mode,
-                                          exposesBrowser: ctx.encoder.exposesBrowser)
+            let workspaceEntries = (spec.workspaces ?? []).enumerated().map { i, workspace in
+                (index: (workspace.index ?? (i + 1)) - 1, spec: workspace)
+            }
+            let floatingOwner: Int? = {
+                if let explicit = workspaceEntries.first(where: { !($0.spec.floating ?? []).isEmpty }) {
+                    return explicit.index
+                }
+                let preferred = (spec.activeWorkspace.map { $0 - 1 }) ?? controller.model.activeIndex
+                if workspaceEntries.contains(where: { $0.index == preferred }) {
+                    return preferred
+                }
+                return workspaceEntries.first?.index
+            }()
+            for entry in workspaceEntries {
+                let ownsFloating = (entry.index == floatingOwner) || !(entry.spec.floating ?? []).isEmpty
+                let applier = SpecApplier(controller: controller, workspace: entry.index,
+                                          spec: entry.spec, mode: mode,
+                                          exposesBrowser: ctx.encoder.exposesBrowser,
+                                          ownsFloatingLayer: ownsFloating)
                 // The visible column count is written at the screen level (`SpecCodec.screen` does
                 // not repeat it inside every workspace): columns that leave out width are scaled by
                 // it, otherwise a spec that says "the screen shows 4 columns" lands with column

@@ -239,15 +239,15 @@ extension WorkspaceTests {
         // A v5 round trip includes the floating layer; v2 JSON, which has no floatings field, still decodes
         // after migration, with an empty floating layer.
         let state = PersistedState(windows: [
-            WindowState(layouts: c.model.layouts, floatings: c.model.floatings, activeIndex: 0)
+            WindowState(layouts: c.model.layouts, floatings: [c.model.floating], activeIndex: 0)
         ])
         let data = try JSONEncoder().encode(state)
         let decoded = try JSONDecoder().decode(PersistedState.self, from: data)
         XCTAssertEqual(decoded.version, 5)
-        XCTAssertEqual(decoded.windows.first?.floatings?.count, c.model.floatings.count)
+        XCTAssertEqual(decoded.windows.first?.floatings?.first?.count, c.model.floating.count)
 
         let legacy = LegacyPersistedState(
-            layouts: c.model.layouts, floatings: c.model.floatings, activeIndex: 0)
+            layouts: c.model.layouts, floatings: [c.model.floating], activeIndex: 0)
         var v2 = try JSONSerialization.jsonObject(
             with: try JSONEncoder().encode(legacy)) as! [String: Any]
         v2["version"] = 2
@@ -1313,7 +1313,7 @@ extension WorkspaceTests {
 
         // The archive: a leaf with kind=browser plus a url.
         let state = PersistedState(windows: [
-            WindowState(layouts: c.model.layouts, floatings: c.model.floatings, activeIndex: ws)
+            WindowState(layouts: c.model.layouts, floatings: [c.model.floating], activeIndex: ws)
         ])
         let json = String(decoding: try JSONEncoder().encode(state), as: UTF8.self)
         XCTAssertTrue(json.contains("\"kind\":\"browser\""))
@@ -1498,5 +1498,394 @@ extension WorkspaceTests {
         c.closePane(b, confirmIfNeeded: false, animated: false)
         c.closePane(a, confirmIfNeeded: false, animated: false)
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+    }
+
+    /// Screen-wide floating panes: Cmd+T floats a pane across every workspace on the screen,
+    /// Cmd+drag move/resize updates the fixed rect across workspace switches, and pressing Cmd+T
+    /// again restores the pane to its original workspace and original tiled slot (following back
+    /// to that workspace and keeping focus on the pane).
+    @MainActor
+    func testFloatingPanePersistsAcrossWorkspacesAndRestoresOriginWorkspaceAndPosition() throws {
+        let c = try controller
+        let home = c.model.activeIndex
+        let wsA = c.model.layouts.count - 2
+        let wsB = c.model.layouts.count - 1
+        let wsC = c.model.layouts.count - 3
+        c.model.switchTo(wsA)
+        defer {
+            c.model.floating.map(\.pane).forEach { c.closePane($0, confirmIfNeeded: false, animated: false) }
+            for ws in [wsA, wsB, wsC] {
+                for p in c.model.layouts[ws].paneList { c.removeFromAnyWorkspace(p) }
+                c.model.layouts[ws] = .empty
+                c.model.lastFocused[ws] = nil
+            }
+            c.model.switchTo(home)
+        }
+        XCTAssertTrue(c.model.layouts[wsA].isEmpty)
+        XCTAssertTrue(c.model.layouts[wsB].isEmpty)
+
+        // Create 3 columns [p1, p2, p3] on wsA and give middle column p2 a custom width of 0.42.
+        let p1 = c.newSurface(workingDirectory: nil)
+        let p2 = c.newSurface(workingDirectory: nil)
+        let p3 = c.newSurface(workingDirectory: nil)
+        c.model.layouts[wsA] = .scrolling(ScrollingStrip(columns: [
+            ScrollingStrip.Column(panes: [p1], widthFactor: c.columnFactor),
+            ScrollingStrip.Column(panes: [p2], widthFactor: 0.42),
+            ScrollingStrip.Column(panes: [p3], widthFactor: c.columnFactor),
+        ]))
+        c.requestFocus(to: p2)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+
+        c.toggleFloat(p2)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        let initialRect = try XCTUnwrap(c.model.floating.first?.rect)
+
+        // Switching to wsB keeps the floating pane visible at the exact same normalized rect.
+        c.switchWorkspace(wsB)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertEqual(c.model.floating.count, 1)
+        XCTAssertTrue(c.model.floating.first?.pane === p2)
+        XCTAssertEqual(c.model.floating.first?.rect, initialRect)
+        XCTAssertTrue(c.paneList.contains(p2))
+
+        // Move and resize while on wsB via Cmd+drag, then verify the new rect holds across wsC and wsA.
+        let window = try XCTUnwrap(c.window)
+        let content = try XCTUnwrap(window.contentView)
+        let barH: CGFloat = c.model.barVisible ? StatusBarView.height : 0
+        let W = content.bounds.width, H = content.bounds.height - barH
+        func windowPoint(_ nx: CGFloat, _ ny: CGFloat) -> NSPoint {
+            let local = NSPoint(x: nx * W, y: content.isFlipped ? ny * H + barH : content.bounds.height - (ny * H + barH))
+            return content.convert(local, to: nil)
+        }
+        let center = windowPoint(initialRect.midX, initialRect.midY)
+        XCTAssertTrue(c.beginFloatingDrag(with: mouse(.leftMouseDown, at: center, in: window)))
+        _ = c.floatingSessionEvent(mouse(.leftMouseDragged, at: NSPoint(x: center.x + 50, y: center.y - 30), in: window))
+        _ = c.floatingSessionEvent(mouse(.leftMouseUp, at: NSPoint(x: center.x + 50, y: center.y - 30), in: window))
+        let movedRect = try XCTUnwrap(c.model.floating.first?.rect)
+        XCTAssertNotEqual(movedRect, initialRect)
+
+        // Resize by dragging the right edge outward.
+        let rightEdge = windowPoint(movedRect.maxX - 3 / W, movedRect.midY)
+        XCTAssertTrue(c.beginFloatingDrag(with: mouse(.leftMouseDown, at: rightEdge, in: window)))
+        _ = c.floatingSessionEvent(mouse(.leftMouseDragged, at: NSPoint(x: rightEdge.x + 40, y: rightEdge.y), in: window))
+        _ = c.floatingSessionEvent(mouse(.leftMouseUp, at: NSPoint(x: rightEdge.x + 40, y: rightEdge.y), in: window))
+        let resizedRect = try XCTUnwrap(c.model.floating.first?.rect)
+        XCTAssertGreaterThan(resizedRect.width, movedRect.width)
+
+        for ws in [wsC, wsA, wsB] {
+            c.switchWorkspace(ws)
+            XCTAssertEqual(c.model.floating.first?.rect, resizedRect,
+                           "floating pane keeps its moved/resized rect across workspace switches")
+            XCTAssertTrue(c.model.floating.first?.pane === p2)
+        }
+
+        // Unfloating on wsB restores p2 back to wsA at its exact original column index (1) and width (0.42),
+        // switches back to wsA, and keeps focus on p2.
+        c.toggleFloat(p2)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        XCTAssertTrue(c.model.floating.isEmpty)
+        XCTAssertEqual(c.model.activeIndex, wsA, "unfloating follows the pane back to its original workspace")
+        XCTAssertTrue(c.focusedPane === p2, "focus stays on the restored pane")
+        XCTAssertTrue(c.model.layouts[wsB].isEmpty, "the workspace we left stays empty")
+        guard case .scrolling(let restoredStrip) = c.model.layouts[wsA] else {
+            return XCTFail("expected scrolling layout on wsA")
+        }
+        XCTAssertEqual(restoredStrip.columns.count, 3)
+        XCTAssertTrue(restoredStrip.columns[0].panes.first === p1)
+        XCTAssertTrue(restoredStrip.columns[1].panes.first === p2, "p2 returns to middle column index 1")
+        XCTAssertTrue(restoredStrip.columns[2].panes.first === p3)
+        XCTAssertEqual(restoredStrip.columns[1].widthFactor, 0.42, accuracy: 0.001,
+                       "p2 keeps its custom column width on restore")
+    }
+
+    /// Unfloating a pane that came from a vertically stacked scrolling column puts it back into
+    /// the exact same column and row even after switching workspaces.
+    @MainActor
+    func testFloatingPaneRestoresOriginalStackedRowInScrolling() throws {
+        let c = try controller
+        let home = c.model.activeIndex
+        let wsA = c.model.layouts.count - 2
+        let wsB = c.model.layouts.count - 1
+        c.model.switchTo(wsA)
+        defer {
+            c.model.floating.map(\.pane).forEach { c.closePane($0, confirmIfNeeded: false, animated: false) }
+            for ws in [wsA, wsB] {
+                for p in c.model.layouts[ws].paneList { c.removeFromAnyWorkspace(p) }
+                c.model.layouts[ws] = .empty
+                c.model.lastFocused[ws] = nil
+            }
+            c.model.switchTo(home)
+        }
+
+        let s1 = c.newSurface(workingDirectory: nil)
+        let s2 = c.newSurface(workingDirectory: nil)
+        let s3 = c.newSurface(workingDirectory: nil)
+        let stackedCol = ScrollingStrip.Column(panes: [s1, s2, s3], widthFactor: c.columnFactor)
+        c.model.layouts[wsA] = .scrolling(ScrollingStrip(columns: [stackedCol]))
+        c.requestFocus(to: s2)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+
+        c.toggleFloat(s2)
+        c.switchWorkspace(wsB)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        c.toggleFloat(s2)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+
+        XCTAssertEqual(c.model.activeIndex, wsA)
+        XCTAssertTrue(c.focusedPane === s2)
+        guard case .scrolling(let strip) = c.model.layouts[wsA] else {
+            return XCTFail("expected scrolling layout")
+        }
+        XCTAssertEqual(strip.columns.count, 1)
+        XCTAssertEqual(strip.columns[0].id, stackedCol.id)
+        XCTAssertEqual(strip.columns[0].panes.map(\.id), [s1.id, s2.id, s3.id],
+                       "s2 returns to row 1 between s1 and s3")
+    }
+
+    /// Unfloating a pane that came from a dwindle split tree restores its original split side,
+    /// direction, ratio, and sibling subtree even when unfloated from another workspace.
+    @MainActor
+    func testFloatingPaneRestoresOriginalDwindleSplitAndRatio() throws {
+        let c = try controller
+        let home = c.model.activeIndex
+        let wsA = c.model.layouts.count - 2
+        let wsB = c.model.layouts.count - 1
+        c.model.switchTo(wsA)
+        defer {
+            c.model.floating.map(\.pane).forEach { c.closePane($0, confirmIfNeeded: false, animated: false) }
+            for ws in [wsA, wsB] {
+                for p in c.model.layouts[ws].paneList { c.removeFromAnyWorkspace(p) }
+                c.model.layouts[ws] = .empty
+                c.model.lastFocused[ws] = nil
+            }
+            c.model.switchTo(home)
+        }
+
+        let d1 = c.newSurface(workingDirectory: nil)
+        let d2 = c.newSurface(workingDirectory: nil)
+        let d3 = c.newSurface(workingDirectory: nil)
+        let rightSubtree: SplitTree<PaneView>.Node = .split(.init(
+            direction: .vertical, ratio: 0.6,
+            left: .leaf(view: d2), right: .leaf(view: d3)
+        ))
+        let rootNode: SplitTree<PaneView>.Node = .split(.init(
+            direction: .horizontal, ratio: 0.35,
+            left: .leaf(view: d1), right: rightSubtree
+        ))
+        c.model.layouts[wsA] = .dwindle(SplitTree(root: rootNode, zoomed: nil))
+        c.requestFocus(to: d1)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+
+        c.toggleFloat(d1)
+        c.switchWorkspace(wsB)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        c.toggleFloat(d1)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+
+        XCTAssertEqual(c.model.activeIndex, wsA)
+        XCTAssertTrue(c.focusedPane === d1)
+        guard case .dwindle(let restored) = c.model.layouts[wsA],
+              case .split(let rootSplit) = restored.root else {
+            return XCTFail("expected restored root split on wsA")
+        }
+        XCTAssertEqual(rootSplit.direction, .horizontal)
+        XCTAssertEqual(rootSplit.ratio, 0.35, accuracy: 0.001)
+        XCTAssertEqual(rootSplit.left, .leaf(view: d1), "d1 returns to the full-height left side")
+        guard case .split(let rightSplit) = rootSplit.right else {
+            return XCTFail("expected intact vertical sibling subtree on the right")
+        }
+        XCTAssertEqual(rightSplit.direction, .vertical)
+        XCTAssertEqual(rightSplit.ratio, 0.6, accuracy: 0.001)
+        XCTAssertEqual(rightSplit.left, .leaf(view: d2))
+        XCTAssertEqual(rightSplit.right, .leaf(view: d3))
+    }
+
+    /// Floating origin survives session persistence (`WindowState` JSON round-trip), so unfloating
+    /// after restart still returns the pane to its original workspace and column position.
+    @MainActor
+    func testFloatingPaneOriginPersistsAcrossArchiveRoundTrip() throws {
+        let app = try XCTUnwrap(NSApp.delegate as? AppDelegate)
+        let primary = try controller
+        let p1 = primary.newSurface(workingDirectory: nil)
+        let p2 = primary.newSurface(workingDirectory: nil)
+        let p3 = primary.newSurface(workingDirectory: nil)
+        let col1 = ScrollingStrip.Column(panes: [p1], widthFactor: 0.485)
+        let col2 = ScrollingStrip.Column(panes: [p2], widthFactor: 0.40)
+        let col3 = ScrollingStrip.Column(panes: [p3], widthFactor: 0.485)
+        let initialStrip = ScrollingStrip(columns: [col1, col2, col3])
+        let slot = try XCTUnwrap(initialStrip.captureFloatingOrigin(of: p2, defaultWidthFactor: 0.485))
+        let origin = FloatingPane.Origin(workspaceIndex: 0, scrolling: slot, dwindle: nil)
+        let fp = FloatingPane(pane: p2, rect: CGRect(x: 0.2, y: 0.2, width: 0.4, height: 0.4), origin: origin)
+
+        let windowState = WindowState(
+            layouts: [.scrolling(initialStrip.removing(p2)), .empty, .empty],
+            floatings: [[fp], [], []],
+            activeIndex: 2
+        )
+        let data = try JSONEncoder().encode(
+            PersistedState(windows: [windowState], keyWindowID: windowState.id))
+        let decoded = try XCTUnwrap(SessionStore.decode(data))
+        let restored = app.restoreSession(from: decoded)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        defer {
+            for ctrl in restored where app.controllers.contains(where: { $0 === ctrl }) {
+                app.closeScreen(ctrl)
+            }
+            primary.window?.makeKeyAndOrderFront(nil)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        }
+
+        let ctrl = try XCTUnwrap(restored.first)
+        XCTAssertEqual(ctrl.model.activeIndex, 2)
+        let restoredFP = try XCTUnwrap(ctrl.model.floating.first)
+        XCTAssertEqual(restoredFP.origin?.workspaceIndex, 0)
+        XCTAssertEqual(restoredFP.origin?.scrolling?.columnIndex, 1)
+
+        ctrl.toggleFloat(restoredFP.pane)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        XCTAssertEqual(ctrl.model.activeIndex, 0, "unfloating after archive restore still returns to original workspace 0")
+        guard case .scrolling(let strip) = ctrl.model.layouts[0] else {
+            return XCTFail("expected scrolling layout on workspace 0")
+        }
+        XCTAssertEqual(strip.columns.count, 3)
+        XCTAssertTrue(strip.columns[1].panes.first === restoredFP.pane, "restored floating pane returns to column index 1")
+        XCTAssertEqual(strip.columns[1].widthFactor, 0.40, accuracy: 0.001)
+    }
+
+    /// Focus rules when a screen-wide floating pane is open: switching to an unvisited workspace
+    /// with tiled panes focuses its tiled pane, remembering floating focus restores it, and an
+    /// empty workspace keeps focus on the visible floating pane.
+    @MainActor
+    func testFloatingPaneFocusAcrossWorkspaceSwitches() throws {
+        let c = try controller
+        let home = c.model.activeIndex
+        let wsA = c.model.layouts.count - 3
+        let wsB = c.model.layouts.count - 2
+        let wsC = c.model.layouts.count - 1
+        c.model.switchTo(wsA)
+        defer {
+            c.model.floating.map(\.pane).forEach { c.closePane($0, confirmIfNeeded: false, animated: false) }
+            for ws in [wsA, wsB, wsC] {
+                for p in c.model.layouts[ws].paneList { c.removeFromAnyWorkspace(p) }
+                c.model.lastFocused[ws] = nil
+            }
+            c.model.switchTo(home)
+        }
+
+        // Populate wsB with a tiled pane and clear its remembered focus.
+        c.model.switchTo(wsB)
+        c.perform(.newTerminal)
+        let tiledB = try XCTUnwrap(c.model.layouts[wsB].paneList.first)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        c.model.lastFocused[wsB] = nil
+
+        // Create and float a pane on wsA.
+        c.model.switchTo(wsA)
+        c.perform(.newTerminal)
+        let floatingPane = try XCTUnwrap(c.model.layouts[wsA].paneList.first)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        c.toggleFloat(floatingPane)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        XCTAssertTrue(c.focusedPane === floatingPane)
+
+        // Switching to unvisited wsB focuses wsB's tiled pane rather than sticking on the floating pane.
+        c.switchWorkspace(wsB)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        XCTAssertTrue(c.focusedPane === tiledB)
+
+        // Explicitly focusing the floating pane on wsB is remembered when leaving and returning.
+        c.requestFocus(to: floatingPane)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        XCTAssertTrue(c.focusedPane === floatingPane)
+        c.switchWorkspace(wsA)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        c.switchWorkspace(wsB)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        XCTAssertTrue(c.focusedPane === floatingPane)
+
+        // Switching to empty wsC falls back to the visible floating pane.
+        c.model.lastFocused[wsC] = nil
+        c.switchWorkspace(wsC)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        XCTAssertTrue(c.focusedPane === floatingPane)
+    }
+
+    /// Legacy archives storing floating panes in multiple workspace slots merge them into the
+    /// screen-wide floating layer on restore; live discovery (ControlResolver, AgentListModel)
+    /// reports each floating pane once per screen, and NoticeLocator treats it as visible on every
+    /// workspace and above zoomed tiles.
+    @MainActor
+    func testFloatingPaneLegacyArchiveMigrationAndSingleDiscovery() throws {
+        let app = try XCTUnwrap(NSApp.delegate as? AppDelegate)
+        let primary = try controller
+        let fp1 = primary.newSurface(workingDirectory: nil)
+        let fp2 = primary.newSurface(workingDirectory: nil)
+        let tiled = primary.newSurface(workingDirectory: nil)
+        let rect1 = CGRect(x: 0.1, y: 0.15, width: 0.35, height: 0.4)
+        let rect2 = CGRect(x: 0.5, y: 0.2, width: 0.35, height: 0.4)
+        let legacyWindow = WindowState(
+            layouts: [
+                .scrolling(ScrollingStrip(pane: tiled, widthFactor: 0.5)),
+                .empty,
+                .empty
+            ],
+            floatings: [
+                [FloatingPane(pane: fp1, rect: rect1)],
+                [FloatingPane(pane: fp2, rect: rect2)],
+                []
+            ],
+            activeIndex: 0)
+        let encoded = try JSONEncoder().encode(
+            PersistedState(windows: [legacyWindow], keyWindowID: legacyWindow.id))
+        let decoded = try XCTUnwrap(SessionStore.decode(encoded))
+        let restored = app.restoreSession(from: decoded)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        defer {
+            for ctrl in restored where app.controllers.contains(where: { $0 === ctrl }) {
+                app.closeScreen(ctrl)
+            }
+            primary.window?.makeKeyAndOrderFront(nil)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        }
+
+        let ctrl = try XCTUnwrap(restored.first)
+        XCTAssertEqual(ctrl.model.floating.count, 2, "legacy floating panes from all workspaces merge into the screen layer")
+        XCTAssertEqual(ctrl.model.floating[0].rect, rect1)
+        XCTAssertEqual(ctrl.model.floating[1].rect, rect2)
+
+        // Archiving back keeps both floating panes in slot 0.
+        let saved = ctrl.windowState()
+        XCTAssertEqual(saved.floatings?.first?.count, 2)
+
+        // ControlResolver and AgentListModel list each floating pane once per screen (never per workspace).
+        let fPane = ctrl.model.floating[0].pane
+        let addressableMatches = ControlResolver.addressablePanes(in: app.screens).filter { $0.pane.id == fPane.id }
+        XCTAssertEqual(addressableMatches.count, 1)
+        XCTAssertEqual(addressableMatches.first?.workspace, ctrl.model.activeIndex)
+
+        let locator = NoticeLocator(screens: app.screens)
+        let demoRule = try AgentRules.parse("""
+        id = "demo"
+        name = "Demo"
+        process = ["demo"]
+        [hooks]
+        SessionStart = "idle"
+        """)
+        let registry = AgentRegistry(rules: [demoRule], center: NoticeCenter(locator: locator), locator: locator)
+        registry.settings.enabled = ["demo"]
+        registry.apply(.hook(agent: "demo", payload: AgentEventPayload(hookEventName: "SessionStart")),
+                       pane: fPane.id)
+        let pickerMatches = AgentListModel.items(in: app.screens, registry: registry).filter { $0.paneID == fPane.id }
+        XCTAssertEqual(pickerMatches.count, 1, "a screen-wide floating agent pane must appear once in the agent picker")
+
+        // NoticeLocator marks the floating pane visible across workspace switches and above tiled zoom.
+        if let tiledPane = ctrl.model.layouts[0].paneList.first {
+            ctrl.controlSetZoom(tiledPane, workspace: 0, on: true)
+        }
+        XCTAssertEqual(locator.activity(fPane.id)?.workspaceVisible, true,
+                       "a floating pane stays visible above a zoomed tiled pane")
+        ctrl.switchWorkspace(2)
+        XCTAssertEqual(locator.activity(fPane.id)?.workspaceVisible, true,
+                       "a floating pane stays visible after switching to another workspace")
     }
 }

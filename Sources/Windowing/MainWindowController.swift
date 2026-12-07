@@ -110,8 +110,46 @@ final class MainWindowController: BaseTerminalController {
     private(set) var isClosed = false
     /// Home display and displacement state for display hot-plug return.
     private(set) var placementState = ScreenPlacementState()
+    /// Last physical display whose `visibleColumns` preference was applied to or recorded from this
+    /// screen, so intra-display resizes or Dock insets never re-trigger display column switches.
+    private var activeColumnsDisplay: DisplayRef?
     /// Suppresses `noteWindowGeometryChanged` while our own code calls `window.setFrame`.
     private var isApplyingProgrammaticFrame = false
+
+    private static func sameDisplayIdentity(_ a: DisplayRef?, _ b: DisplayRef?) -> Bool {
+        guard let a, let b else { return a == nil && b == nil }
+        if let ua = a.uuid, !ua.isEmpty, let ub = b.uuid, !ub.isEmpty {
+            return ua == ub
+        }
+        if let na = a.name, !na.isEmpty, let nb = b.name, !nb.isEmpty {
+            return na == nb
+        }
+        return false
+    }
+
+    /// Physical display currently hosting this window (even while temporarily displaced).
+    func currentLiveDisplayRef() -> DisplayRef? {
+        let (topology, realScreens) = session.currentTopology()
+        if realScreens != nil {
+            return DisplayRef(screen: window?.screen ?? NSScreen.main)
+        }
+        return (currentDisplayDescriptor(in: topology, realScreens: nil) ?? topology.main)?.displayRef
+    }
+
+    /// Apply `display`'s remembered column count (when `[workspace] visible-columns` is unset in
+    /// `config.toml`), or seed `display` with the current `visibleColumns` if `seedIfUnset` is true.
+    private func applyDisplayColumnPreference(for display: DisplayRef?, seedIfUnset: Bool) {
+        guard let display else { return }
+        activeColumnsDisplay = display
+        guard session.settings.visibleColumns == nil else { return }
+        if let remembered = session.displayVisibleColumns(for: display) {
+            if remembered != visibleColumns {
+                setVisibleColumns(remembered, persist: false)
+            }
+        } else if seedIfUnset {
+            session.seedDisplayVisibleColumnsIfUnset(visibleColumns, for: display)
+        }
+    }
 
     private func withProgrammaticFrame<T>(_ body: () -> T) -> T {
         let previous = isApplyingProgrammaticFrame
@@ -340,7 +378,7 @@ final class MainWindowController: BaseTerminalController {
         // come adrift from the window's first responder (see
         // SurfaceView.viewWillMove(toWindow:)).
         for publisher in [model.$layouts.map { _ in () }.eraseToAnyPublisher(),
-                          model.$floatings.map { _ in () }.eraseToAnyPublisher(),
+                          model.$floating.map { _ in () }.eraseToAnyPublisher(),
                           model.$titles.map { _ in () }.eraseToAnyPublisher(),
                           model.$activeIndex.map { _ in () }.eraseToAnyPublisher()] {
             publisher.dropFirst().sink { [weak self] in
@@ -370,7 +408,7 @@ final class MainWindowController: BaseTerminalController {
         // mutation site are guaranteed to miss cases, and `perform()` is reentrant, so the same
         // event would be reported several times.
         for publisher in [model.$layouts.map { _ in () }.eraseToAnyPublisher(),
-                          model.$floatings.map { _ in () }.eraseToAnyPublisher(),
+                          model.$floating.map { _ in () }.eraseToAnyPublisher(),
                           model.$titles.map { _ in () }.eraseToAnyPublisher(),
                           model.$activeIndex.map { _ in () }.eraseToAnyPublisher(),
                           model.$closingPanes.map { _ in () }.eraseToAnyPublisher()] {
@@ -434,7 +472,8 @@ final class MainWindowController: BaseTerminalController {
         // returns true and does nothing (AppKit complains about a "different window ((null))") -
         // hence Ghostty.moveFocus, which waits for the mount before setting it.
         if !restoring { ensureStarterPane(inheriting: inheritedDirectory) }
-        place(on: screen, restoredFrame: restoredFrame, restoredDisplayFrame: restoredDisplayFrame)
+        place(on: screen, restoredFrame: restoredFrame,
+              restoredDisplayFrame: restoredDisplayFrame, isRestoring: restoring)
         window.makeKeyAndOrderFront(nil)
 
         // All three engine notifications carry a SurfaceView as their object and are registered
@@ -659,7 +698,7 @@ final class MainWindowController: BaseTerminalController {
     /// flush them, because that would cut short a close animation that is still playing.
     func windowState() -> WindowState {
         var layouts = model.layouts
-        var floatings = model.floatings
+        var liveFloating = model.floating
         let closing = model.closingPanes
         if !closing.isEmpty {
             for i in layouts.indices {
@@ -673,8 +712,12 @@ final class MainWindowController: BaseTerminalController {
                     }
                 }
             }
-            for i in floatings.indices { floatings[i].removeAll { closing.contains($0.pane.id) } }
+            liveFloating.removeAll { closing.contains($0.pane.id) }
         }
+        // Keep the v5 archive shape (`[[FloatingPane]]`): slot 0 carries the screen-wide floating
+        // layer so older archives and SessionStateTests stay compatible without a version bump.
+        let floatings: [[FloatingPane]] = [liveFloating]
+            + Array(repeating: [], count: max(0, layouts.count - 1))
         // While fullscreen the window fills the display, so what has to be archived is the frame
         // to restore when fullscreen ends. While displaced because the home display is unplugged,
         // archive the home display and frame instead of the temporary fallback.
@@ -682,12 +725,27 @@ final class MainWindowController: BaseTerminalController {
         let liveDisplay = realScreens != nil
             ? DisplayRef(screen: window?.screen)
             : currentDisplayDescriptor(in: topology, realScreens: nil)?.displayRef
+        let excluded = session.excludedDisplayUUIDs(for: self, in: topology)
         let archived = placementState.archivedPlacement(
             liveDisplay: liveDisplay,
             liveNonFullscreenFrame: savedFrame ?? window?.frame,
             in: topology,
-            excludingUUIDs: session.excludedDisplayUUIDs(for: self, in: topology),
+            excludingUUIDs: excluded,
             isDisplayReconfigurationInFlight: session.isScreenReflowPending)
+        let archivingHomeWhileAbsent: Bool = {
+            guard let pref = placementState.preferred else { return false }
+            return placementState.isDisplaced
+                || session.isScreenReflowPending
+                || topology.match(for: pref.display, excludingUUIDs: excluded) == nil
+        }()
+        let archivedColumns: Int = {
+            if archivingHomeWhileAbsent,
+               session.settings.visibleColumns == nil,
+               let homeCols = session.displayVisibleColumns(for: archived.display) {
+                return homeCols
+            }
+            return visibleColumns
+        }()
         return WindowState(
             id: windowID,
             layouts: layouts,
@@ -696,7 +754,7 @@ final class MainWindowController: BaseTerminalController {
             // If no workspace was ever named, omit the field entirely: in the vast majority of
             // archives it would be a row of nulls taking up space for nothing.
             workspaceTitles: model.titles.contains(where: { $0 != nil }) ? model.titles : nil,
-            visibleColumns: visibleColumns,
+            visibleColumns: archivedColumns,
             display: archived.display,
             frame: archived.frame,
             isFullscreen: isSimpleFullscreen,
@@ -708,13 +766,11 @@ final class MainWindowController: BaseTerminalController {
     /// badge without reading the layout.
     func syncZoomFlags() {
         guard !isClosed else { return }
-        for (index, layout) in model.layouts.enumerated() {
+        for layout in model.layouts {
             let zoomed = ControlStateEncoder.zoomedPaneID(in: layout)
             for pane in layout.paneList { pane.setZoomed(pane.id == zoomed) }
-            if model.floatings.indices.contains(index) {
-                for floating in model.floatings[index] { floating.pane.setZoomed(false) }
-            }
         }
+        for floating in model.floating { floating.pane.setZoomed(false) }
     }
 
     /// The zoom badge's click: un-zoom whatever is zoomed in the active workspace.
@@ -818,6 +874,20 @@ final class MainWindowController: BaseTerminalController {
                 currentDisplay: current,
                 currentNonFullscreenFrame: savedFrame ?? window.frame,
                 in: topology)
+            if let homeDisplay = state.display {
+                session.seedDisplayVisibleColumnsIfUnset(state.visibleColumns ?? visibleColumns,
+                                                         for: homeDisplay)
+            }
+            if placementState.isDisplaced {
+                applyDisplayColumnPreference(for: current?.displayRef, seedIfUnset: false)
+            } else if let settled = current?.displayRef ?? state.display {
+                if state.visibleColumns == nil {
+                    applyDisplayColumnPreference(for: settled, seedIfUnset: true)
+                } else {
+                    activeColumnsDisplay = settled
+                    session.seedDisplayVisibleColumnsIfUnset(visibleColumns, for: settled)
+                }
+            }
         }
         return true
     }
@@ -826,8 +896,11 @@ final class MainWindowController: BaseTerminalController {
     /// includes normalizing historical column widths and padding out the floating layer.
     private func applyArchive(layouts: [WorkspaceLayout], floatings rawFloatings: [[FloatingPane]]?,
                               activeIndex: Int, titles: [String?]? = nil) -> Bool {
-        let floatings = rawFloatings ?? Array(repeating: [], count: layouts.count)
-        guard !(layouts.allSatisfy(\.isEmpty) && floatings.allSatisfy(\.isEmpty)) else { return false }
+        var seenFloating = Set<UUID>()
+        let flattenedFloating = (rawFloatings ?? []).flatMap { $0 }.filter {
+            seenFloating.insert($0.pane.id).inserted
+        }
+        guard !(layouts.allSatisfy(\.isEmpty) && flattenedFloating.isEmpty) else { return false }
         // Normalize old state: 0.49 (from when the peek was 2%) and 0.44 (from when it was 6%) were
         // the historical default column widths, so map them onto the current column factor. Widths
         // the user adjusted by hand are kept exactly as they are.
@@ -840,11 +913,7 @@ final class MainWindowController: BaseTerminalController {
             }
             return .scrolling(strip)
         }
-        model.floatings = floatings
-        if model.floatings.count < model.layouts.count {
-            model.floatings.append(contentsOf: Array(
-                repeating: [], count: model.layouts.count - model.floatings.count))
-        }
+        model.floating = flattenedFloating
         // Apply the names first and let setWorkspaceCount align the length afterwards (an old
         // archive has no such field, which means no workspace was ever named).
         if let titles { model.titles = titles }
@@ -883,7 +952,8 @@ final class MainWindowController: BaseTerminalController {
     private func place(
         on screen: NSScreen?,
         restoredFrame: CGRect? = nil,
-        restoredDisplayFrame: CGRect? = nil
+        restoredDisplayFrame: CGRect? = nil,
+        isRestoring: Bool = false
     ) {
         guard let window else { return }
         let (topology, realScreens) = session.currentTopology()
@@ -893,6 +963,9 @@ final class MainWindowController: BaseTerminalController {
                 ?? topology.main
             if let current {
                 placementState.pin(to: current, frame: savedFrame ?? window.frame)
+                if !isRestoring {
+                    applyDisplayColumnPreference(for: current.displayRef, seedIfUnset: true)
+                }
             }
         }
         if let restoredFrame {
@@ -953,6 +1026,9 @@ final class MainWindowController: BaseTerminalController {
     /// moves always override any pending displaced home display).
     func move(to display: DisplayDescriptor, realScreen: NSScreen? = nil) {
         guard let window else { return }
+        if !placementState.isDisplaced, let sourceRef = currentLiveDisplayRef() {
+            session.seedDisplayVisibleColumnsIfUnset(visibleColumns, for: sourceRef)
+        }
         let (topology, realScreens) = session.currentTopology()
         let alreadyThere: Bool
         if let realScreen {
@@ -963,6 +1039,9 @@ final class MainWindowController: BaseTerminalController {
         if alreadyThere {
             if placementState.isDisplaced || placementState.preferred?.display != display.displayRef {
                 placementState.pin(to: display, frame: savedFrame ?? window.frame)
+            }
+            if !Self.sameDisplayIdentity(activeColumnsDisplay, display.displayRef) {
+                applyDisplayColumnPreference(for: display.displayRef, seedIfUnset: true)
             }
             return
         }
@@ -997,6 +1076,7 @@ final class MainWindowController: BaseTerminalController {
             }
         }
         placementState.pin(to: display, frame: placed)
+        applyDisplayColumnPreference(for: display.displayRef, seedIfUnset: true)
     }
 
     /// "Show on all desktops": there is no public API to assign a window to a Space, so
@@ -1111,7 +1191,7 @@ final class MainWindowController: BaseTerminalController {
         // this screen alive. Closing a screen should end the processes inside it.
         window?.contentView = nil
         model.layouts = model.layouts.map { _ in .empty }
-        model.floatings = model.floatings.map { _ in [] }
+        model.floating = []
         model.scratchpadVisible = false
         model.scratchpadSurface = nil
         // Safety net for sessions not registered in allPanes (normally empty - the loop above has
@@ -1344,14 +1424,20 @@ final class MainWindowController: BaseTerminalController {
     /// Set the visible column count and re-lay every scrolling workspace to the new factor
     func setVisibleColumns(_ n: Int, persist: Bool = true) {
         let clamped = min(max(n, 1), 6)
+        if persist {
+            if session.sessionStore.url == SessionStore.defaultURL {
+                UserDefaults.standard.set(clamped, forKey: "quickterm.visibleColumns")
+            }
+            if let liveDisplay = currentLiveDisplayRef() {
+                activeColumnsDisplay = liveDisplay
+                session.recordDisplayVisibleColumns(clamped, for: liveDisplay)
+            }
+        }
         guard clamped != visibleColumns || !model.layoutsMatch(factor: columnFactor) else {
             visibleColumns = clamped
             return
         }
         visibleColumns = clamped
-        if persist {
-            UserDefaults.standard.set(clamped, forKey: "quickterm.visibleColumns")
-        }
         model.visibleColumnsDisplay = clamped
         let factor = columnFactor
         for i in model.layouts.indices {
@@ -1375,30 +1461,74 @@ final class MainWindowController: BaseTerminalController {
         guard let focused = target ?? focusedPane,
               paneList.contains(focused) else { return }
         if let idx = model.floating.firstIndex(where: { $0.pane === focused }) {
-            // Put it back into the tiling: scrolling = a new column right of the last one,
-            // dwindle = the regular insert.
+            // Put it back into its original workspace and tiled slot (falling back to the active
+            // workspace when no origin was recorded or the origin workspace no longer exists), and
+            // switch back to that workspace keeping focus on the pane.
             let fp = model.floating.remove(at: idx)
-            switch model.layout {
+            let targetWorkspace: Int = {
+                if let originWorkspace = fp.origin?.workspaceIndex,
+                   model.layouts.indices.contains(originWorkspace) {
+                    return originWorkspace
+                }
+                return model.activeIndex
+            }()
+            switch model.layouts[targetWorkspace] {
             case .scrolling(let strip):
-                model.layout = .scrolling(strip.insertingColumnRight(
-                    of: strip.paneList.last, pane: fp.pane, widthFactor: columnFactor))
+                if let slot = fp.origin?.scrolling {
+                    model.layouts[targetWorkspace] = .scrolling(
+                        strip.restoring(fp.pane, to: slot, fallbackWidthFactor: columnFactor)
+                    )
+                } else {
+                    model.layouts[targetWorkspace] = .scrolling(strip.insertingColumnRight(
+                        of: strip.paneList.last, pane: fp.pane, widthFactor: columnFactor))
+                }
             case .dwindle(let tree):
-                if tree.isEmpty {
-                    model.layout = .dwindle(SplitTree(view: fp.pane))
+                if let slot = fp.origin?.dwindle {
+                    model.layouts[targetWorkspace] = .dwindle(
+                        tree.restoring(fp.pane, to: slot, bounds: dwindleLayoutSize)
+                    )
+                } else if tree.isEmpty {
+                    model.layouts[targetWorkspace] = .dwindle(SplitTree(view: fp.pane))
                 } else if let anchor = tree.root?.leaves().first,
                           let t = try? tree.inserting(
                             view: fp.pane, at: anchor,
                             direction: tree.dwindleDirection(for: anchor, in: dwindleLayoutSize)) {
-                    model.layout = .dwindle(t)
+                    model.layouts[targetWorkspace] = .dwindle(t)
                 }
+            }
+            if model.activeIndex != targetWorkspace {
+                let oldWorkspace = model.activeIndex
+                if model.lastFocused[oldWorkspace] == fp.pane.id {
+                    model.lastFocused[oldWorkspace] = model.layouts[oldWorkspace].paneList.first?.id
+                }
+                model.appearingPane = nil
+                model.lastFocused[targetWorkspace] = fp.pane.id
+                model.switchTo(targetWorkspace)
             }
             requestFocus(to: fp.pane)
         } else {
             // Float it up, Omarchy-style togglefloating: a fixed size, centered (width = the
-            // default column width x 0.75, height = 45% of the content area).
+            // default column width x 0.75, height = 45% of the content area), recording its
+            // original workspace and tiled slot for exact restoration on unfloat.
+            let origin: FloatingPane.Origin = {
+                switch model.layout {
+                case .scrolling(let strip):
+                    return FloatingPane.Origin(
+                        workspaceIndex: model.activeIndex,
+                        scrolling: strip.captureFloatingOrigin(of: focused, defaultWidthFactor: columnFactor),
+                        dwindle: nil
+                    )
+                case .dwindle(let tree):
+                    return FloatingPane.Origin(
+                        workspaceIndex: model.activeIndex,
+                        scrolling: nil,
+                        dwindle: tree.captureFloatingOrigin(of: focused)
+                    )
+                }
+            }()
             let rect = FloatingPane.defaultRect(columnFactor: columnFactor)
-            removeFromActiveLayout(focused)
-            model.floating.append(FloatingPane(pane: focused, rect: rect).clamped())
+            guard controlDetach(focused) else { return }
+            model.floating.append(FloatingPane(pane: focused, rect: rect, origin: origin).clamped())
             requestFocus(to: focused)
         }
     }
@@ -1727,6 +1857,9 @@ final class MainWindowController: BaseTerminalController {
         excludingUUIDs: Set<String>
     ) {
         guard !isClosed, let window else { return }
+        if !placementState.isDisplaced, let homeRef = placementState.preferred?.display {
+            session.seedDisplayVisibleColumnsIfUnset(visibleColumns, for: homeRef)
+        }
         let current = currentDisplayDescriptor(in: topology, realScreens: realScreens)
         let action = placementState.reflow(
             currentDisplay: current,
@@ -1743,9 +1876,10 @@ final class MainWindowController: BaseTerminalController {
             }
             return window.screen ?? NSScreen.main
         }
+        let settledDisplay: DisplayDescriptor?
         switch action {
         case .none:
-            return
+            settledDisplay = current
         case .applySimpleFullscreen(let targetIndex, let restoreFrame, let fullscreenFrame):
             let targetScreen = resolveRealScreen(targetIndex)
             let constrainedRestore = targetScreen.map { window.constrainFrameRect(restoreFrame, to: $0) }
@@ -1757,6 +1891,8 @@ final class MainWindowController: BaseTerminalController {
             if window.frame != fullscreenFrame {
                 withProgrammaticFrame { window.setFrame(fullscreenFrame, display: true) }
             }
+            settledDisplay = targetIndex.flatMap { topology.displays.indices.contains($0) ? topology.displays[$0] : nil }
+                ?? current
         case .applyWindowFrame(let targetIndex, let frame):
             let targetScreen = resolveRealScreen(targetIndex)
             let fitted = targetScreen.map { window.constrainFrameRect(frame, to: $0) } ?? frame
@@ -1766,6 +1902,12 @@ final class MainWindowController: BaseTerminalController {
             if fitted != window.frame {
                 withProgrammaticFrame { window.setFrame(fitted, display: true) }
             }
+            settledDisplay = targetIndex.flatMap { topology.displays.indices.contains($0) ? topology.displays[$0] : nil }
+                ?? current
+        }
+        if let settledRef = settledDisplay?.displayRef,
+           !Self.sameDisplayIdentity(activeColumnsDisplay, settledRef) {
+            applyDisplayColumnPreference(for: settledRef, seedIfUnset: !placementState.isDisplaced)
         }
     }
 
@@ -2075,7 +2217,7 @@ final class MainWindowController: BaseTerminalController {
         // A value-semantics switch: instant, no animation (faithful to Omarchy).
         model.switchTo(index)
         let remembered = model.lastFocused[index].flatMap { id in paneList.first { $0.id == id } }
-        if let target = remembered ?? focusedPane {
+        if let target = remembered ?? model.layout.paneList.first ?? focusedPane {
             requestFocus(to: target)
         }
     }
@@ -2086,10 +2228,13 @@ final class MainWindowController: BaseTerminalController {
         guard model.layouts.indices.contains(index), index != model.activeIndex,
               let focused = focusedPane else { return }
 
-        // A floating pane moves to the target workspace with its floating state intact.
-        if let idx = model.floating.firstIndex(where: { $0.pane === focused }) {
-            let fp = model.floating.remove(at: idx)
-            model.floatings[index].append(fp)
+        // A floating pane already spans every workspace on this screen: switch to the target
+        // workspace and keep focus on the floating pane.
+        if model.floating.contains(where: { $0.pane === focused }) {
+            flushPendingCloses()
+            model.appearingPane = nil
+            model.lastFocused[model.activeIndex] = focused.id
+            model.lastFocused[index] = focused.id
             model.switchTo(index)
             requestFocus(to: focused)
             return
@@ -2591,11 +2736,16 @@ final class MainWindowController: BaseTerminalController {
         forgetFileManagerSession(view)
         (view as? BrowserPaneView)?.paneWillClose()
         (view as? Ghostty.SurfaceView)?.dismissResumeOffer()
-        for i in model.layouts.indices {
-            if let idx = model.floatings[i].firstIndex(where: { $0.pane === view }) {
-                model.floatings[i].remove(at: idx)
-                return
+        if let idx = model.floating.firstIndex(where: { $0.pane === view }) {
+            model.floating.remove(at: idx)
+            if floatingDrag?.pane === view {
+                floatingDrag = nil
+                resetFloatingCursor()
             }
+            if resizeTarget === view { resizeTarget = nil }
+            return
+        }
+        for i in model.layouts.indices {
             switch model.layouts[i] {
             case .dwindle(let tree):
                 if let node = tree.root?.node(view: view) {
@@ -2777,12 +2927,21 @@ extension MainWindowController: NSWindowDelegate {
               let window, !window.styleMask.contains(.fullScreen) else { return }
         let (topology, realScreens) = session.currentTopology()
         let current = currentDisplayDescriptor(in: topology, realScreens: realScreens)
+        let previousHome = placementState.isDisplaced ? nil : placementState.preferred?.display
         placementState.recordUserGeometryChange(
             currentDisplay: current,
             currentNonFullscreenFrame: savedFrame ?? window.frame,
             in: topology,
             excludingUUIDs: session.excludedDisplayUUIDs(for: self, in: topology),
             isDisplayReconfigurationInFlight: session.isScreenReflowPending)
+        if !placementState.isDisplaced, !session.isScreenReflowPending,
+           let settledRef = placementState.preferred?.display,
+           !Self.sameDisplayIdentity(activeColumnsDisplay ?? previousHome, settledRef) {
+            if let previousHome {
+                session.seedDisplayVisibleColumnsIfUnset(visibleColumns, for: previousHome)
+            }
+            applyDisplayColumnPreference(for: settledRef, seedIfUnset: true)
+        }
         if scheduleSave { session.sessionStore.scheduleSave() }
     }
 
@@ -2790,6 +2949,19 @@ extension MainWindowController: NSWindowDelegate {
     /// live resize posts a notification every frame.
     func windowDidMove(_ notification: Foundation.Notification) {
         noteWindowGeometryChanged(scheduleSave: true)
+    }
+
+    func windowDidChangeScreen(_ notification: Foundation.Notification) {
+        guard !isClosed, !isApplyingProgrammaticFrame, !session.isScreenReflowPending,
+              let window else { return }
+        if window.styleMask.contains(.fullScreen) {
+            guard !placementState.isDisplaced, let liveRef = currentLiveDisplayRef(),
+                  !Self.sameDisplayIdentity(activeColumnsDisplay, liveRef) else { return }
+            applyDisplayColumnPreference(for: liveRef, seedIfUnset: true)
+            session.sessionStore.scheduleSave()
+        } else {
+            noteWindowGeometryChanged(scheduleSave: true)
+        }
     }
 
     func windowDidEndLiveResize(_ notification: Foundation.Notification) {

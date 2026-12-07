@@ -128,21 +128,30 @@ struct PersistedState: Codable {
     /// separately here. nil, or a window missing from the list, means unknown and it is ordered by
     /// its position in the archive.
     var stackingOrder: [UUID]?
+    /// Per-display remembered scrolling column counts (optional v5 envelope field; omitted when
+    /// empty so older and default archives stay compact and compatible).
+    var displayVisibleColumns: [DisplayColumnPreference]?
 
     init(windows: [WindowState], keyWindowID: UUID? = nil, stackingOrder: [UUID]? = nil,
+         displayVisibleColumns: [DisplayColumnPreference]? = nil,
          version: Int = PersistedState.currentVersion) {
         self.version = version
         self.windows = windows
         self.keyWindowID = keyWindowID
         self.stackingOrder = stackingOrder
+        self.displayVisibleColumns = (displayVisibleColumns?.isEmpty == true) ? nil : displayVisibleColumns
     }
 
-    private enum CodingKeys: String, CodingKey { case version, windows, keyWindowID, stackingOrder }
+    private enum CodingKeys: String, CodingKey {
+        case version, windows, keyWindowID, stackingOrder, displayVisibleColumns
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         version = try c.decodeIfPresent(Int.self, forKey: .version) ?? PersistedState.currentVersion
         stackingOrder = try c.decodeIfPresent([UUID].self, forKey: .stackingOrder)
+        let decodedPrefs = try? c.decodeIfPresent([DisplayColumnPreference].self, forKey: .displayVisibleColumns)
+        displayVisibleColumns = (decodedPrefs?.isEmpty == true) ? nil : decodedPrefs
         // Decode window by window, leniently: if one screen's archive is broken (the engine
         // refused a pane, a field was hand-edited into nonsense) only that one is dropped and the
         // remaining screens restore as usual - one bad window must not take the whole session down.
@@ -218,6 +227,8 @@ final class SessionStore {
     private let writesAllowed: Bool
     /// Snapshot source injected by tests (nil = take it from the registry)
     var snapshotOverride: (() -> PersistedState)?
+    /// Per-display column preferences provider wired by `AppSession`.
+    var displayColumnsProvider: (() -> [DisplayColumnPreference])?
     /// How many writes actually hit the disk (the counter the debounce tests assert on)
     private(set) var writeCount = 0
     /// How many debounced saves have been queued (the counter the trigger-point tests assert on;
@@ -347,7 +358,8 @@ final class SessionStore {
         stacking += live.map(\.windowID).filter { !stacking.contains($0) }
         return PersistedState(windows: live.map { $0.windowState() },
                               keyWindowID: key?.windowID,
-                              stackingOrder: stacking)
+                              stackingOrder: stacking,
+                              displayVisibleColumns: displayColumnsProvider?())
     }
 
     /// Before the first write, keep a verbatim copy of "an archive written by a different version"

@@ -66,6 +66,7 @@ struct OverlayPanelView: View {
     @EnvironmentObject var theme: ThemeManager
     @EnvironmentObject private var i18n: Localization
     @ObservedObject var model: WorkspaceModel
+    var availableHeight: CGFloat? = nil
     let onChoose: (Int) -> Void
 
     var body: some View {
@@ -74,7 +75,8 @@ struct OverlayPanelView: View {
             case .backgrounds: backgroundGrid
             case .keybindings: keybindingList
             case .menu: menuList
-            case .agents: AgentPickerListView(model: model, onChoose: onChoose)
+            case .agents:
+                AgentPickerListView(model: model, availableHeight: availableHeight, onChoose: onChoose)
             case .themes, nil: EmptyView()
             }
         }

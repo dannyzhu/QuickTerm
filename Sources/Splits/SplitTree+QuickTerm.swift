@@ -30,7 +30,7 @@ extension SplitTree {
         return found.isLeft ? leaves.first : leaves.last
     }
 
-    private static func parentSplit(of target: Node, in node: Node) -> (split: Node.Split, isLeft: Bool)? {
+    fileprivate static func parentSplit(of target: Node, in node: Node) -> (split: Node.Split, isLeft: Bool)? {
         guard case .split(let s) = node else { return nil }
         if s.left == target { return (s, true) }
         if s.right == target { return (s, false) }
@@ -90,5 +90,86 @@ extension SplitTree {
             left: s.left,
             right: s.right)
         return .init(root: try root.replacingNode(at: parentPath, with: .split(flipped)), zoomed: nil)
+    }
+}
+
+extension SplitTree where ViewType == PaneView {
+    /// Snapshot `view`'s parent split (direction, ratio, side, and sibling subtree leaves) before
+    /// floating it so unfloating can restore the exact split structure.
+    func captureFloatingOrigin(of view: PaneView) -> FloatingPane.Origin.DwindleSlot? {
+        guard let root else { return nil }
+        if root == .leaf(view: view) {
+            return FloatingPane.Origin.DwindleSlot(
+                wasLoneRoot: true,
+                direction: nil,
+                ratio: nil,
+                wasLeft: nil,
+                siblingLeafIDs: []
+            )
+        }
+        guard let found = Self.parentSplit(of: .leaf(view: view), in: root) else { return nil }
+        let sibling = found.isLeft ? found.split.right : found.split.left
+        return FloatingPane.Origin.DwindleSlot(
+            wasLoneRoot: false,
+            direction: found.split.direction,
+            ratio: found.split.ratio,
+            wasLeft: found.isLeft,
+            siblingLeafIDs: sibling.leaves().map(\.id)
+        )
+    }
+
+    /// Put a previously floated pane back at its original split position by locating the lowest
+    /// common ancestor of the surviving sibling subtree leaves and re-wrapping it with the
+    /// recorded split direction, ratio, and side.
+    func restoring(_ view: PaneView, to slot: FloatingPane.Origin.DwindleSlot,
+                   bounds: CGSize? = nil) -> Self {
+        guard let root else { return SplitTree(view: view) }
+        let dir: Direction = slot.direction ?? {
+            guard let anchor = root.leaves().first else { return .horizontal }
+            return dwindleDirection(for: anchor, in: bounds) == .right ? .horizontal : .vertical
+        }()
+        let ratio = slot.ratio ?? 0.5
+        let wasLeft = slot.wasLeft ?? true
+
+        let siblingSet = Set(slot.siblingLeafIDs)
+        let survivingPaths: [[Path.Component]] = siblingSet.isEmpty
+            ? []
+            : root.leaves()
+                .filter { siblingSet.contains($0.id) }
+                .compactMap { root.path(to: .leaf(view: $0))?.path }
+
+        if let firstPath = survivingPaths.first {
+            var prefix = firstPath
+            for path in survivingPaths.dropFirst() {
+                var common = 0
+                while common < prefix.count, common < path.count, prefix[common] == path[common] {
+                    common += 1
+                }
+                prefix = Array(prefix.prefix(common))
+            }
+            let lcaPath = Path(path: prefix)
+            if let targetNode = root.node(at: lcaPath) {
+                let split = Node.Split(
+                    direction: dir,
+                    ratio: ratio,
+                    left: wasLeft ? .leaf(view: view) : targetNode,
+                    right: wasLeft ? targetNode : .leaf(view: view)
+                )
+                if lcaPath.isEmpty {
+                    return SplitTree(root: .split(split), zoomed: nil)
+                }
+                if let newRoot = try? root.replacingNode(at: lcaPath, with: .split(split)) {
+                    return SplitTree(root: newRoot, zoomed: nil)
+                }
+            }
+        }
+
+        let fallbackSplit = Node.Split(
+            direction: dir,
+            ratio: ratio,
+            left: wasLeft ? .leaf(view: view) : root,
+            right: wasLeft ? root : .leaf(view: view)
+        )
+        return SplitTree(root: .split(fallbackSplit), zoomed: nil)
     }
 }

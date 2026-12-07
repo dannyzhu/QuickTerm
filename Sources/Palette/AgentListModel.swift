@@ -151,7 +151,7 @@ enum AgentListModel {
 
             for w in model.layouts.indices {
                 let tiled = model.layouts[w].paneList.filter { !model.closingPanes.contains($0.id) }
-                let floats = (model.floatings.indices.contains(w) ? model.floatings[w] : [])
+                let floats = model.floating(forWorkspace: w)
                     .map(\.pane)
                     .filter { !model.closingPanes.contains($0.id) }
                 let panesInWorkspace = tiled + floats
@@ -202,6 +202,38 @@ enum AgentListModel {
     /// Only genuine pointer movement (`>= 0.5pt` in screen coordinates) changes selection, so
     /// opening the panel under a stationary cursor or scrolling the list with ↑/↓ never steals
     /// keyboard selection.
+    static let rowHeight: CGFloat = 54
+    static let rowDividerHeight: CGFloat = 1
+    static let minVisibleRows: Int = 8
+    static let normalMaxHeightRatio: CGFloat = 0.70
+    static let compactMaxHeightRatio: CGFloat = 0.90
+
+    /// Exact height of `rowCount` agent rows including 1pt dividers between adjacent rows.
+    static func rowsContentHeight(rowCount: Int) -> CGFloat {
+        guard rowCount > 0 else { return 0 }
+        return CGFloat(rowCount) * rowHeight + CGFloat(rowCount - 1) * rowDividerHeight
+    }
+
+    /// Computes the vertical viewport height for a non-empty running-agents list:
+    /// - At least 8 rows (`439pt`) when `availableHeight` permits.
+    /// - Grows with `itemCount` up to 70% of `availableHeight` on normal/tall screens, scrolling
+    ///   beyond that.
+    /// - When 70% of `availableHeight` cannot fit 8 rows, expands the ceiling up to 8 rows capped
+    ///   by 90% of `availableHeight`, scrolling when exceeded.
+    static func listViewportHeight(itemCount: Int, availableHeight: CGFloat?) -> CGFloat {
+        let minEightHeight = rowsContentHeight(rowCount: minVisibleRows)
+        let contentHeight = rowsContentHeight(rowCount: max(itemCount, 1))
+        let desiredHeight = max(contentHeight, minEightHeight)
+        guard let availableHeight, availableHeight > 0 else {
+            return minEightHeight
+        }
+        let maxAllowedHeight = min(
+            max(availableHeight * normalMaxHeightRatio, minEightHeight),
+            availableHeight * compactMaxHeightRatio
+        )
+        return min(desiredHeight, maxAllowedHeight)
+    }
+
     static func hoverSelection(
         currentSelection: Int,
         hoveredIndex: Int,
@@ -229,10 +261,18 @@ struct AgentPickerListView: View {
     @EnvironmentObject var theme: ThemeManager
     @EnvironmentObject private var i18n: Localization
     @ObservedObject var model: WorkspaceModel
+    var availableHeight: CGFloat? = nil
     let onChoose: (Int) -> Void
 
     @State private var lastMouseLocation: CGPoint?
     @State private var suppressNextAutoScroll = false
+
+    init(model: WorkspaceModel, availableHeight: CGFloat? = nil,
+         onChoose: @escaping (Int) -> Void) {
+        self.model = model
+        self.availableHeight = availableHeight
+        self.onChoose = onChoose
+    }
 
     var body: some View {
         let language = i18n.language
@@ -243,15 +283,19 @@ struct AgentPickerListView: View {
                 .padding(.vertical, 18)
                 .padding(.horizontal, 24)
         } else {
+            let viewportHeight = AgentListModel.listViewportHeight(
+                itemCount: model.agentItems.count,
+                availableHeight: availableHeight
+            )
             TimelineView(.periodic(from: .now, by: 0.25)) { context in
                 ScrollViewReader { proxy in
                     ScrollView {
                         rowsStack(now: context.date, language: language)
                     }
-                    .frame(maxHeight: 440, alignment: .top)
+                    .frame(height: viewportHeight, alignment: .top)
                     .onAppear {
                         lastMouseLocation = NSEvent.mouseLocation
-                        proxy.scrollTo(model.panelSelection, anchor: .top)
+                        proxy.scrollTo(model.panelSelection)
                     }
                     .onChange(of: model.panelSelection) { _, sel in
                         if suppressNextAutoScroll {
@@ -329,9 +373,9 @@ struct AgentPickerListView: View {
             }
             .frame(width: metaWidth, alignment: .leading)
         }
-        .padding(.vertical, 9)
         .padding(.leading, 18)
         .padding(.trailing, 14)
+        .frame(height: AgentListModel.rowHeight)
         .background(isSelected ? theme.foreground.opacity(0.11) : .clear)
         .overlay(alignment: .leading) {
             if isSelected {

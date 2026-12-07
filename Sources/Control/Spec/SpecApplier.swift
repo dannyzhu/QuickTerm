@@ -82,6 +82,9 @@ final class SpecApplier {
     /// columns and no column writes a width" lands with the widths of the current visible column
     /// count
     var visibleColumnsHint: Int?
+    /// Whether this applier owns the screen's floating layer (matching existing floating panes
+    /// against `spec.floating` and writing `controller.model.floating`).
+    var ownsFloatingLayer: Bool
     /// **Tests only**: throw at a given stage, to pin down "a failure after acting has to report
     /// partial honestly". Always nil in production
     var fault: ((Stage) throws -> Void)?
@@ -95,18 +98,21 @@ final class SpecApplier {
     private(set) var didPreflight = false
 
     init(controller: MainWindowController, workspace: Int, spec: WorkspaceSpec, mode: Mode,
-         exposesBrowser: Bool = true) {
+         exposesBrowser: Bool = true, ownsFloatingLayer: Bool? = nil) {
         self.controller = controller
         self.workspace = workspace
         self.spec = spec
         self.mode = mode
         self.exposesBrowser = exposesBrowser
+        self.ownsFloatingLayer = ownsFloatingLayer
+            ?? (workspace == controller.model.activeIndex || !(spec.floating ?? []).isEmpty)
     }
 
     var existingPanes: [PaneView] {
         let model = controller.model
         let closing = model.closingPanes
-        return (model.layouts[workspace].paneList + model.floatings[workspace].map(\.pane))
+        let floatingPanes = ownsFloatingLayer ? model.floating.map(\.pane) : []
+        return (model.layouts[workspace].paneList + floatingPanes)
             .filter { !closing.contains($0.id) }
     }
 
@@ -287,8 +293,9 @@ final class SpecApplier {
         // must not count as a no-op either).
         let floatingPlan = slots.filter { $0.isFloating }
         let wantFloating = buildFloatings(floatingPlan.compactMap(\.existing))
-        let liveFloating = controller.model.floatings[workspace]
-            .filter { !controller.model.closingPanes.contains($0.pane.id) }
+        let liveFloating = ownsFloatingLayer
+            ? controller.model.floating.filter { !controller.model.closingPanes.contains($0.pane.id) }
+            : []
         if floatingPlan.compactMap(\.existing).count == floatingPlan.count,
            Self.floatingSignature(liveFloating) != Self.floatingSignature(wantFloating) {
             out.append(ControlChange("\(path).floating",
@@ -400,8 +407,8 @@ final class SpecApplier {
         }
         if let wanted = Self.wantedTitle(spec) { controller.model.setTitle(wanted, at: workspace) }
         controller.model.layouts[workspace] = layout
-        if !floatings.isEmpty || !controller.model.floatings[workspace].isEmpty {
-            controller.model.floatings[workspace] = floatings
+        if ownsFloatingLayer, !floatings.isEmpty || !controller.model.floating.isEmpty {
+            controller.model.floating = floatings
         }
         for made in madeList { ControlPaneFactory.register(made, controller: controller) }
 

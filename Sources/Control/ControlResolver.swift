@@ -47,8 +47,8 @@ struct ControlResolver {
             for i in model.layouts.indices where model.layouts[i].paneList.contains(where: { $0 === pane }) {
                 return (controller, i)
             }
-            for i in model.floatings.indices where model.floatings[i].contains(where: { $0.pane === pane }) {
-                return (controller, i)
+            if model.floating.contains(where: { $0.pane === pane }) {
+                return (controller, model.activeIndex)
             }
         }
         return nil
@@ -64,7 +64,7 @@ struct ControlResolver {
                 for pane in model.layouts[i].paneList where !model.closingPanes.contains(pane.id) {
                     out.append((pane, controller, i))
                 }
-                for floating in model.floatings[i] where !model.closingPanes.contains(floating.pane.id) {
+                for floating in model.floating(forWorkspace: i) where !model.closingPanes.contains(floating.pane.id) {
                     out.append((floating.pane, controller, i))
                 }
             }
@@ -390,7 +390,7 @@ struct ControlResolver {
     /// fall back to that workspace's first pane
     private func focusedAddressablePane(in controller: MainWindowController, workspace: Int) -> PaneView? {
         let model = controller.model
-        let panes = model.layouts[workspace].paneList + model.floatings[workspace].map(\.pane)
+        let panes = model.layouts[workspace].paneList + model.floating(forWorkspace: workspace).map(\.pane)
         let live = panes.filter { !model.closingPanes.contains($0.id) }
         if workspace == model.activeIndex, let focused = controller.focusedPane,
            live.contains(where: { $0 === focused }) {
