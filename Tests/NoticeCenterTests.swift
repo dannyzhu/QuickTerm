@@ -659,6 +659,25 @@ final class NoticeCenterTests: XCTestCase {
         XCTAssertEqual(notice.workspace, 0, "the stored pair stays: a history entry needs it")
     }
 
+    func testCountsChangeDuringActivityPassPublishesObjectWillChange() throws {
+        let controller = try XCTUnwrap(app.screens.primary)
+        let pane = try addPane(workspace: 0)
+        center.post(request(pane, source: .agent("claude-code"), title: "Awaiting approval"))
+        XCTAssertEqual(center.needsUserCount(screen: controller.windowID, workspace: 0), 1)
+
+        var published = 0
+        let token = center.objectWillChange.sink { _ in published += 1 }
+        defer { token.cancel() }
+
+        locator.entries[pane]?.workspace = 1
+        center.flushActivityPass()
+
+        XCTAssertGreaterThanOrEqual(published, 1,
+                                    "moving a blocked pane must notify SwiftUI observers of NoticeCenter")
+        XCTAssertEqual(center.needsUserCount(screen: controller.windowID, workspace: 0), 0)
+        XCTAssertEqual(center.needsUserCount(screen: controller.windowID, workspace: 1), 1)
+    }
+
     /// A history entry can outlive its pane, and then the pair recorded at post time is all
     /// there is.
     func testLocationFallsBackToThePostedPairWhenThePaneIsGone() throws {

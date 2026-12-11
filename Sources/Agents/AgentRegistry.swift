@@ -734,11 +734,40 @@ final class AgentRegistry: NoticeSink {
             "agent",
             "\(rules.id) pane=\(describePane(pane)) signal=\(signal.label) state=\(before?.state.rawValue ?? "none")→\(after?.state.rawValue ?? "none") needsUser=\(wasNeedsUser)→\(isNeedsUser)")
 
+        // Resolve any stale `done` info notice once the agent leaves `done` (e.g. a new turn
+        // starts, goes idle, blocks on approval, or exits). Leaving it live causes the next
+        // finished turn to coalesce as `.duplicate` or `.superseded` with `raised == false`,
+        // silently swallowing its banner.
+        if let prev = before, prev.state == .done,
+           after?.agent != prev.agent || after?.state != .done {
+            let how: NoticeResolution
+            switch signal {
+            case .processes, .childExited:
+                how = .agentGone
+            case .hook, .report, .notification, .programStatus:
+                how = .stateChanged
+            }
+            center.resolveAll(pane: pane, how, urgency: .info, source: .agent(prev.agent),
+                              includePrograms: false)
+        }
+
         // The hook took over a prompt a report had raised: post again, so the alarm carries the
         // hook's evidence and origin (same key, so it supersedes the report's).
+        // Likewise when a second, distinct alarm arrives while the pane already needs the user
+        // (a different state such as `blocked` -> `error`, a different detail, or a new tool name):
+        // supersede so the banner replaces/re-presents (e.g. after a previous alarm was quieted).
+        // A tool-less repeat of the same `(state, detail)` when a tool-bearing alarm is already
+        // live (e.g. Claude Code's delayed `Notification(permission_prompt)` after
+        // `PermissionRequest(Bash)`) is not a new prompt and must not strip the tool name.
         let takesOverReport = before?.evidence == .programStatus
             && (after?.evidence == .hook || after?.evidence == .report)
-        if isNeedsUser, !wasNeedsUser || takesOverReport, let status = after {
+        let supersedesNeedsUser: Bool = {
+            guard wasNeedsUser, let before, let after else { return false }
+            if before.state != after.state || before.detail != after.detail { return true }
+            if let tool = after.tool, tool != before.tool { return true }
+            return false
+        }()
+        if isNeedsUser, !wasNeedsUser || takesOverReport || supersedesNeedsUser, let status = after {
             let body = agentNoticeDescription(status: status, rules: rules, pane: pane,
                                               message: status.message)
             let request = NoticeRequest(
@@ -1167,16 +1196,19 @@ final class AgentRegistry: NoticeSink {
         let newIDs = Set(new.map(\.report.id))
 
         var touchesBlocked = false
+        var touchesFinished = false
         var finished: [ProgramStatusStore.Record] = []
         for record in new {
             let report = record.report
             let previous = oldByID[report.id]
             if let previous, previous.state == report.state, previous.kind == report.kind { continue }
             if previous?.state == .blocked || report.state == .blocked { touchesBlocked = true }
+            if previous?.state == .done || previous?.state == .error { touchesFinished = true }
             if report.state == .done || report.state == .error { finished.append(record) }
         }
-        for (id, report) in oldByID where !newIDs.contains(id) && report.state == .blocked {
-            touchesBlocked = true
+        for (id, report) in oldByID where !newIDs.contains(id) {
+            if report.state == .blocked { touchesBlocked = true }
+            if report.state == .done || report.state == .error { touchesFinished = true }
         }
 
         if touchesBlocked {
@@ -1190,6 +1222,9 @@ final class AgentRegistry: NoticeSink {
         if let latest = finished.max(by: { $0.updatedAt < $1.updatedAt }),
            latest.report.state == .error || center.settings.done {
             postProgramNotice(latest.report, source: source, label: label, urgency: .info, pane: pane)
+        } else if touchesFinished,
+                  !new.contains(where: { $0.report.state == .done || $0.report.state == .error }) {
+            center.resolveAll(pane: pane, .stateChanged, urgency: .info, source: source)
         }
     }
 

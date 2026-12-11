@@ -81,7 +81,8 @@ struct OverlayPanelView: View {
             }
         }
         .frame(maxWidth: panelWidth)
-        .background(theme.background.opacity(0.95))
+        .background(OverlayPanelBackground(baseOpacity: 0.95))
+        .clipped()
         .overlay(Rectangle().stroke(theme.accent, lineWidth: 2))
         .font(.custom("Monaco", size: 15))
         .foregroundStyle(theme.foreground)

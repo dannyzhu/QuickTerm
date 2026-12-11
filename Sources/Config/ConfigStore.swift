@@ -258,6 +258,8 @@ enum ConfigStore {
         var paneGap: Int = 5
         /// Gaussian blur radius for inactive panes (0–10pt, default 2.5) — the frosted look.
         var inactiveBlur: Double = 2.5
+        /// Gaussian blur strength behind overlay panels (0.0–1.0, default 0.2 = 20%; 0 disables blur).
+        var overlayBlur: Double = 0.2
         /// Draw the title on a pane's top border (on by default). Only titles that were set
         /// explicitly are drawn, truncated to 20 characters.
         var paneTitle: Bool = true
@@ -399,6 +401,7 @@ enum ConfigBindings {
         "appearance.bar-opacity": { v, s in v.doubleValue.map { s.barOpacity = $0 } },
         "appearance.divider-opacity": { v, s in v.doubleValue.map { s.dividerOpacity = $0 } },
         "appearance.inactive-blur": { v, s in v.doubleValue.map { s.inactiveBlur = $0 } },
+        "appearance.overlay-blur": { v, s in v.doubleValue.map { s.overlayBlur = $0 } },
         "appearance.pane-padding": { v, s in v.intValue.map { s.panePadding = $0 } },
         "appearance.pane-gap": { v, s in v.intValue.map { s.paneGap = $0 } },
         "appearance.pane-title": { v, s in v.boolValue.map { s.paneTitle = $0 } },

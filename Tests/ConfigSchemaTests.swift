@@ -610,6 +610,7 @@ final class ConfigHotReloadTests: XCTestCase {
         XCTAssertEqual(BrowserExtensionManager.shared.isEnabled, expected.browserExtensions)
         XCTAssertTrue(session.themeManager.overlayExtra()
             .contains("window-padding-x = \(expected.panePadding)"))
+        XCTAssertEqual(session.themeManager.overlayBlur, expected.overlayBlur, accuracy: 0.0001)
         XCTAssertEqual(controller.visibleColumns, expected.visibleColumns ?? columnsBefore)
     }
 }

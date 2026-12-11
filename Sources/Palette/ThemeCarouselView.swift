@@ -236,7 +236,8 @@ struct ThemeCarouselView: View {
         }
         .padding(.vertical, 9)
         .padding(.horizontal, 16)
-        .background(theme.background.opacity(0.92))
+        .background(OverlayPanelBackground(baseOpacity: 0.92))
+        .clipped()
         .overlay(Rectangle().stroke(theme.accent, lineWidth: 1.5))
         .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
     }
@@ -247,7 +248,8 @@ struct ThemeCarouselView: View {
             .foregroundStyle(theme.foreground.opacity(0.72))
             .padding(.vertical, 4)
             .padding(.horizontal, 10)
-            .background(theme.background.opacity(0.75))
+            .background(OverlayPanelBackground(baseOpacity: 0.75))
+            .clipped()
     }
 }
 

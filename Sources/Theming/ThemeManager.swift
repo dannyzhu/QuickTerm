@@ -29,6 +29,8 @@ final class ThemeManager: ObservableObject {
     /// Frosted background for inactive panes (on when config `inactive-blur` > 0). What gets
     /// blurred is the wallpaper behind the pane; the text stays sharp.
     @Published private(set) var inactiveBlur = 2.5
+    /// Gaussian blur intensity behind overlay panels (config `overlay-blur`, 0–1, default 0.2 = 20%).
+    @Published private(set) var overlayBlur = 0.2
     /// Top status bar background opacity (config `bar-opacity`, default 0.75; pure UI layer).
     @Published private(set) var barOpacity = 0.75
     /// Opacity of the thin dwindle divider (config `divider-opacity`, default 0.2; pure UI layer).
@@ -48,6 +50,16 @@ final class ThemeManager: ObservableObject {
 
     var frostedInactive: Bool { opacityEnabled && inactiveBlur > 0 }
 
+    /// Effective overlay Gaussian blur intensity (0–1), disabled when transparency is turned off.
+    var effectiveOverlayBlur: Double { opacityEnabled ? overlayBlur : 0 }
+
+    /// Fill opacity layered over `OverlayBackdropBlur` so the theme background colour stays
+    /// faithful while letting the Gaussian-blurred backdrop remain legible and clean.
+    func overlayFillOpacity(base: Double = 0.95) -> Double {
+        guard opacityEnabled else { return 1.0 }
+        return overlayBlur > 0 ? min(base, 0.88) : base
+    }
+
     /// Background opacity for the top status bar and the rest of the chrome (the bar-opacity
     /// value), governed by the Cmd+Backspace master switch; switched off = fully opaque.
     var effectiveChromeOpacity: Double { opacityEnabled ? barOpacity : 1.0 }
@@ -64,6 +76,7 @@ final class ThemeManager: ObservableObject {
 
     func updateFromConfig(passthrough: String, followEngine: Bool, panePadding: Int = 8,
                           paneOpacity: Double = 0.92, inactiveBlur: Double = 2.5,
+                          overlayBlur: Double = 0.2,
                           activeOpacity: Double = 0.98, barOpacity: Double = 0.75,
                           dividerOpacity: Double = 0.2, paneGap: Int = 5,
                           paneTitle: Bool = true, workspaceTitle: Bool = true,
@@ -74,6 +87,7 @@ final class ThemeManager: ObservableObject {
         workspaceTitleEnabled = workspaceTitle  // pure UI layer
         self.activeOpacity = activeOpacity  // pure UI layer
         self.inactiveBlur = inactiveBlur  // pure UI layer
+        self.overlayBlur = overlayBlur  // pure UI layer
         self.barOpacity = barOpacity  // pure UI layer
         self.dividerOpacity = dividerOpacity  // pure UI layer
         guard passthrough != ghosttyPassthrough

@@ -61,7 +61,7 @@ final class NoticeCenter: ObservableObject {
 
     /// Panes with at least one live `needsUser`, and where each of them is. Recomputed after
     /// every change and handed to the sinks only when it actually moved.
-    private(set) var counts = NoticeCounts()
+    @Published private(set) var counts = NoticeCounts()
 
     /// The `[notifications]` values. Writing it re-derives every registered sink's `isEnabled`.
     var settings = NoticeSettings() {

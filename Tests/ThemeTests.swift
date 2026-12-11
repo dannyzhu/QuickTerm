@@ -173,4 +173,59 @@ final class ThemeTests: XCTestCase {
         XCTAssertEqual(UserDefaults.standard.string(forKey: savedThemeKey), target.name)
         XCTAssertEqual(UserDefaults.standard.integer(forKey: savedBgKey), 0)
     }
+
+    @MainActor
+    func testOverlayBlurDefaultsRangeAndMasterSwitch() {
+        XCTAssertEqual(ConfigStore.Settings().overlayBlur, 0.2, accuracy: 0.0001)
+        XCTAssertEqual(ConfigStore.parse("[appearance]\noverlay-blur = 0.5\n").overlayBlur, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(ConfigStore.parse("[appearance]\noverlay-blur = -1\n").overlayBlur, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(ConfigStore.parse("[appearance]\noverlay-blur = 2.5\n").overlayBlur, 1.0, accuracy: 0.0001)
+
+        let bad = ConfigStore.parseDetailed("[appearance]\noverlay-blur = blur\n")
+        XCTAssertEqual(bad.settings.overlayBlur, 0.2, accuracy: 0.0001)
+        XCTAssertTrue(bad.diagnostics.contains { $0.id == "appearance.overlay-blur" })
+
+        let manager = ThemeManager()
+        XCTAssertEqual(manager.overlayBlur, 0.2, accuracy: 0.0001)
+        XCTAssertEqual(manager.effectiveOverlayBlur, 0.2, accuracy: 0.0001)
+        XCTAssertEqual(manager.overlayFillOpacity(base: 0.95), 0.88, accuracy: 0.0001)
+        XCTAssertEqual(manager.overlayFillOpacity(base: 0.75), 0.75, accuracy: 0.0001)
+
+        manager.updateFromConfig(passthrough: "", followEngine: false, overlayBlur: 0)
+        XCTAssertEqual(manager.effectiveOverlayBlur, 0, accuracy: 0.0001)
+        XCTAssertEqual(manager.overlayFillOpacity(base: 0.95), 0.95, accuracy: 0.0001)
+
+        manager.updateFromConfig(passthrough: "", followEngine: false, overlayBlur: 0.4)
+        XCTAssertEqual(manager.effectiveOverlayBlur, 0.4, accuracy: 0.0001)
+
+        manager.toggleOpacity()
+        XCTAssertFalse(manager.opacityEnabled)
+        XCTAssertEqual(manager.effectiveOverlayBlur, 0, accuracy: 0.0001)
+        XCTAssertEqual(manager.overlayFillOpacity(base: 0.95), 1.0, accuracy: 0.0001)
+    }
+
+    @MainActor
+    func testOverlayBackdropBlurRadiusMappingAndHitTest() {
+        XCTAssertEqual(OverlayBackdropBlur.blurRadius(forStrength: 0), 0, accuracy: 0.0001)
+        XCTAssertEqual(OverlayBackdropBlur.blurRadius(forStrength: 0.2), 6.0, accuracy: 0.0001)
+        XCTAssertEqual(OverlayBackdropBlur.blurRadius(forStrength: 1.0), 30.0, accuracy: 0.0001)
+        XCTAssertEqual(OverlayBackdropBlur.blurRadius(forStrength: -0.5), 0, accuracy: 0.0001)
+        XCTAssertEqual(OverlayBackdropBlur.blurRadius(forStrength: 2.0), 30.0, accuracy: 0.0001)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 200),
+            styleMask: .borderless, backing: .buffered, defer: false
+        )
+        let view = OverlayBackdropNSView(frame: NSRect(x: 0, y: 0, width: 200, height: 200))
+        window.contentView?.addSubview(view)
+        view.updateBlur(strength: 0.2)
+        view.layoutSubtreeIfNeeded()
+        view.displayIfNeeded()
+
+        XCTAssertNil(view.hitTest(NSPoint(x: 10, y: 10)),
+                     "backdrop blur view must never intercept clicks or hover events")
+        if let radius = view.appliedGaussianBlurRadius() {
+            XCTAssertEqual(radius, 6.0, accuracy: 0.001)
+        }
+    }
 }

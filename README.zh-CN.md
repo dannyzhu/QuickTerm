@@ -193,6 +193,7 @@ xcodebuild -project QuickTerm.xcodeproj -scheme QuickTerm -configuration Debug t
 浏览器 pane 的边界：没有 Widevine DRM（Netflix/Spotify 网页版不可用）、没有系统密码自动填充和通行密钥（这类流程请用 `Cmd+Shift+O` 到系统浏览器完成）。
 
 | `inactive-blur` | 2.5 | `> 0` 时非激活的平铺 pane 背后垫磨砂（模糊的是壁纸，文字不受影响；浮动 pane 不垫；目前数值只作开关） |
+| `overlay-blur` | 0.2 | Agent 列表、主菜单、快捷键速查、壁纸与主题等弹出层背景高斯模糊强度（0–1；0 关闭，默认 0.2 即 20%） |
 
 `Cmd+Backspace` 一键关掉全部透明度（pane 与顶栏变不透明）；`Cmd+Shift+Backspace` 开关 gaps。
 
@@ -437,6 +438,7 @@ quickterm mcp --list-tools | jq -r '.tools[].name'
 # bar-opacity = 0.75     # 顶部状态条背景透明度（0–1）
 # divider-opacity = 0.2  # dwindle 分隔细线不透明度（0–1；0 隐藏，1 实线）
 # inactive-blur = 2.5    # 非激活 pane 磨砂背景（> 0 开启；0 关闭）
+# overlay-blur = 0.2     # Agent 列表、主菜单、快捷键速查等弹出层背景高斯模糊强度（0–1；0 关闭，默认 0.2 即 20%）
 # pane-padding = 8       # pane 内终端四边留白（pt，0–32；默认 8）
 # pane-gap = 5           # 每 pane 每边留白 pt（0–20；相邻间距 = 2×gap；scrolling / dwindle 一致）
 # pane-title = true      # 把标题画在 pane 上边框上（只显示手动设过的标题，最长 20 字）

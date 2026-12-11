@@ -196,6 +196,7 @@ The list belongs to the pane: closing the pane cancels whatever is still downloa
 Browser pane limits: no Widevine DRM (Netflix/Spotify web) and no system password autofill or passkeys (use `Cmd+Shift+O` to finish such flows in the system browser).
 
 | `inactive-blur` | 2.5 | `> 0` puts a frosted-glass backdrop behind inactive tiled panes (blurs the wallpaper, not the text; floating panes are exempt; the numeric value is currently on/off only) |
+| `overlay-blur` | 0.2 | Gaussian blur strength behind overlay panels (agent list, main menu, keybindings, wallpaper picker, theme bar), 0–1 (0 turns it off; default 0.2 = 20%) |
 
 `Cmd+Backspace` turns all the transparency off at once (panes and bar go opaque); `Cmd+Shift+Backspace` toggles the gaps.
 
@@ -450,6 +451,7 @@ Drop-in agent instructions: copy [`docs/agents/AGENTS.quickterm.md`](docs/agents
 # bar-opacity = 0.75     # 0–1, top status bar background
 # divider-opacity = 0.2  # 0–1, dwindle split divider line (0 hides it)
 # inactive-blur = 2.5    # > 0 enables frosted inactive panes; 0 turns it off
+# overlay-blur = 0.2     # Gaussian blur intensity behind overlay panels such as the agent picker and menu (0–1; 0 turns it off, default 0.2 = 20%)
 # pane-padding = 8       # terminal padding in pt, 0–32 (default 8)
 # pane-gap = 5           # 0–20 pt around each pane (neighbours end up 2×gap apart)
 # pane-title = true      # draw the title into the pane's top border (only titles you set; 20 chars max)

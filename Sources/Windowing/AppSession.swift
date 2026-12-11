@@ -480,6 +480,7 @@ final class AppSession {
             panePadding: settings.panePadding,
             paneOpacity: settings.paneOpacity,
             inactiveBlur: settings.inactiveBlur,
+            overlayBlur: settings.overlayBlur,
             activeOpacity: settings.activeOpacity,
             barOpacity: settings.barOpacity,
             dividerOpacity: settings.dividerOpacity,

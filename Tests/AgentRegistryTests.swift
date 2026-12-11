@@ -1739,5 +1739,145 @@ final class AgentRegistryTests: XCTestCase {
         XCTAssertNil(registry.status(pane: pane.id)?.sessionID)
         XCTAssertNil(registry.status(pane: pane.id)?.sessionTitle)
     }
+
+    func testHookDoneBannerFiresOnSecondTurnAfterActiveFirstTurn() throws {
+        installFloodSinks()
+        let pane = try addPane()
+        let active = PaneActivity(appActive: true, screenKey: true,
+                                  workspaceVisible: true, focused: true)
+        let inactive = PaneActivity(appActive: false, screenKey: false,
+                                    workspaceVisible: false, focused: false)
+        locator.entries[pane.id]?.activity = active
+
+        // Turn 1 finishes while the user is looking at the pane: notice is recorded, banner skipped.
+        registry.apply(hook("PreToolUse", tool: "Bash"), pane: pane.id)
+        now += 1
+        registry.apply(hook("Stop"), pane: pane.id)
+        XCTAssertEqual(center.live(pane: pane.id).count, 1)
+        XCTAssertTrue(recorder.added.isEmpty, "pane is active so turn 1 skips the banner")
+
+        // User switches away, then Turn 2 starts and finishes while the pane is inactive.
+        locator.entries[pane.id]?.activity = inactive
+        center.flushActivityPass()
+        now += 1
+        registry.apply(hook("PreToolUse", tool: "Bash"), pane: pane.id)
+        XCTAssertTrue(center.live(pane: pane.id).isEmpty,
+                      "leaving done for a new turn must resolve the previous turn's info notice")
+
+        now += 1
+        registry.apply(hook("Stop"), pane: pane.id)
+        XCTAssertEqual(recorder.added.count, 1,
+                       "turn 2 finishing while inactive must present a banner")
+        XCTAssertEqual(recorder.added.last?.content.title, L("notice.agent.done", "Demo"))
+    }
+
+    func testProgramStatusDoneBannerFiresOnSecondTurnAfterActiveFirstTurn() throws {
+        useProgramStore()
+        installFloodSinks()
+        let pane = try addPane()
+        let active = PaneActivity(appActive: true, screenKey: true,
+                                  workspaceVisible: true, focused: true)
+        let inactive = PaneActivity(appActive: false, screenKey: false,
+                                    workspaceVisible: false, focused: false)
+        locator.entries[pane.id]?.activity = active
+
+        // Turn 1 finishes while active: banner skipped, info notice stored.
+        send(report(.working), pane.id, after: 1)
+        send(report(.done, message: "first summary"), pane.id, after: 1)
+        XCTAssertEqual(center.live(pane: pane.id).count, 1)
+        XCTAssertTrue(recorder.added.isEmpty)
+
+        // Pane goes inactive; Turn 2 starts and finishes with a different summary.
+        locator.entries[pane.id]?.activity = inactive
+        center.flushActivityPass()
+        send(report(.working), pane.id, after: 1)
+        XCTAssertTrue(center.live(pane: pane.id).isEmpty,
+                      "leaving done for working must resolve the previous turn's info notice")
+
+        send(report(.done, message: "second summary"), pane.id, after: 1)
+        XCTAssertEqual(recorder.added.count, 1,
+                       "turn 2 with a new summary must present a banner")
+
+        // Turn 3 after an active done -> working -> inactive done with the SAME summary.
+        locator.entries[pane.id]?.activity = active
+        center.flushActivityPass()
+        send(report(.working), pane.id, after: 15)
+        send(report(.done, message: "second summary"), pane.id, after: 1)
+        XCTAssertEqual(recorder.added.count, 1, "active done skips banner")
+
+        locator.entries[pane.id]?.activity = inactive
+        center.flushActivityPass()
+        send(report(.working), pane.id, after: 15)
+        send(report(.done, message: "second summary"), pane.id, after: 1)
+        XCTAssertEqual(recorder.added.count, 2,
+                       "turn 3 with an identical summary must also present a banner")
+    }
+
+    func testSecondDistinctHookApprovalSupersedesAndDoesNotDowngradeTool() throws {
+        let ruleWithNotification = """
+        id = "demo"
+        name = "Demo"
+        process = ["demo"]
+
+        [fields]
+        session = "$.session_id"
+        message = "$.message"
+        tool    = "$.tool_name"
+        error   = "$.error_type"
+        summary = ["$.tool_input.command", "$.message"]
+
+        [hooks]
+        SessionStart      = "idle"
+        UserPromptSubmit  = "working:thinking"
+        PermissionRequest = "blocked:approval"
+        StopFailure       = "error"
+        Stop              = "done"
+        SessionEnd        = "released"
+
+        [hooks.Notification]
+        field = "$.notification_type"
+
+        [hooks.Notification.values]
+        permission_prompt = "blocked:approval"
+        """
+        registry.reloadRulesForTesting([try AgentRules.parse(ruleWithNotification)])
+        registry.settings.enabled = ["demo"]
+        installFloodSinks()
+        let pane = try addPane()
+        let origin = NoticeOrigin(lineageRoot: 42, sessionID: "s1")
+
+        // First approval prompt arrives while pane is inactive.
+        registry.apply(hook("PermissionRequest", tool: "Bash", session: "s1"),
+                       pane: pane.id, origin: origin)
+        XCTAssertEqual(recorder.added.count, 1)
+        XCTAssertEqual(center.live(pane: pane.id).first?.title,
+                       L("notice.agent.approval", "Demo", "Bash"))
+
+        // User types into the pane (quieting the banner while staying in blocked under lifecycle hooks).
+        center.userDidType(in: pane.id)
+        recorder.reset()
+
+        // Delayed tool-less Notification(permission_prompt) for the same prompt must not downgrade or re-banner.
+        now += 6
+        let reminder = PaneSignal.hook(
+            agent: "demo",
+            payload: AgentEventPayload(hookEventName: "Notification",
+                                       notificationType: "permission_prompt",
+                                       sessionID: "s1"))
+        registry.apply(reminder, pane: pane.id, origin: origin)
+        XCTAssertEqual(center.live(pane: pane.id).first?.title,
+                       L("notice.agent.approval", "Demo", "Bash"),
+                       "tool-less permission_prompt reminder must keep the live tool name")
+        XCTAssertTrue(recorder.added.isEmpty, "reminder must not re-present a quieted banner")
+
+        // Second distinct tool asking while still in blocked supersedes and re-presents the banner.
+        now += 1
+        registry.apply(hook("PermissionRequest", tool: "Edit", session: "s1"),
+                       pane: pane.id, origin: origin)
+        XCTAssertEqual(center.live(pane: pane.id).first?.title,
+                       L("notice.agent.approval", "Demo", "Edit"))
+        XCTAssertEqual(recorder.added.count, 1,
+                       "a second distinct tool approval must supersede and re-present the banner")
+    }
 }
 
