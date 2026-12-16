@@ -455,9 +455,12 @@ final class SessionStateTests: XCTestCase {
         XCTAssertNil(a.agentResumeRecord, "what was decoded is not what this run's quit will capture")
     }
 
-    /// The crash case: a record decoded at launch must not be written back by any save made
-    /// during the run, or a crash leaves it in the archive for the launch after.
-    func testMidRunSaveNeverWritesTheDecodedRecord() throws {
+    /// An unconsumed `ResumeOffer` survives mid-run archive writes (so a forced reboot after a
+    /// display reflow or layout change does not lose the button), and leaves the archive as soon
+    /// as the offer is dismissed or accepted. An uncaptured `agentResumeRecord` is still never
+    /// written until the quit-time save.
+    func testMidRunSavePreservesPendingOfferUntilConsumed() throws {
+        try XCTSkipIf(AgentRegistry.shared.rules["claude-code"] == nil, "bundled rules not loaded")
         let c = try XCTUnwrap(try app.controller)
         let source = c.newSurface(workingDirectory: nil)
         source.agentResumeRecord = AgentResumeRecord(agent: "claude-code", session: "a1b2c3d4")
@@ -467,12 +470,27 @@ final class SessionStateTests: XCTestCase {
         let decoded = try XCTUnwrap(SessionStore.decode(saved)).windows[0]
         let pane = try XCTUnwrap(decoded.layouts[0].paneList.first as? Ghostty.SurfaceView)
         XCTAssertEqual(pane.restoredAgentResume, AgentResumeRecord(agent: "claude-code", session: "a1b2c3d4"))
+        XCTAssertNotNil(pane.resumeOffer, "decoded pane has an active resume offer")
 
         let midRun = try withQuitSave(false) { try encode(decoded) }
-        XCTAssertFalse(try XCTUnwrap(String(data: midRun, encoding: .utf8)).contains("agentResume"),
-                       "a save during the run writes no record")
-        XCTAssertEqual(pane.restoredAgentResume, AgentResumeRecord(agent: "claude-code", session: "a1b2c3d4"),
-                       "the offer still has what the previous quit captured")
+        let midRunDecoded = try XCTUnwrap(SessionStore.decode(midRun)).windows[0]
+        let midRunPane = try XCTUnwrap(midRunDecoded.layouts[0].paneList.first as? Ghostty.SurfaceView)
+        XCTAssertEqual(midRunPane.restoredAgentResume,
+                       AgentResumeRecord(agent: "claude-code", session: "a1b2c3d4"),
+                       "a mid-run save keeps an unconsumed ResumeOffer across a forced reboot")
+
+        // Accepting the offer drops the pending record from mid-run saves.
+        midRunPane.acceptResumeOffer()
+        defer { midRunPane.dismissResumeOffer() }
+        let afterAccept = try withQuitSave(false) { try encode(midRunDecoded) }
+        XCTAssertFalse(try XCTUnwrap(String(data: afterAccept, encoding: .utf8)).contains("agentResume"),
+                       "once accepted, a mid-run save writes no agentResume key")
+
+        // Dismissing the offer also drops the pending record from mid-run saves.
+        pane.dismissResumeOffer()
+        let afterDismiss = try withQuitSave(false) { try encode(decoded) }
+        XCTAssertFalse(try XCTUnwrap(String(data: afterDismiss, encoding: .utf8)).contains("agentResume"),
+                       "once dismissed, a mid-run save writes no agentResume key")
 
         // Even a capture's record is not written until the quit-time save.
         pane.agentResumeRecord = AgentResumeRecord(agent: "codex", session: nil)
@@ -482,6 +500,32 @@ final class SessionStateTests: XCTestCase {
         let reread = try XCTUnwrap(SessionStore.decode(atQuit)).windows[0]
         XCTAssertEqual((reread.layouts[0].paneList.first as? Ghostty.SurfaceView)?.restoredAgentResume,
                        AgentResumeRecord(agent: "codex", session: nil))
+    }
+
+    /// Dismissing an active resume offer on a mounted pane schedules a debounced archive save so
+    /// `state.json` promptly drops the consumed record.
+    func testDismissingResumeOfferSchedulesSave() throws {
+        try XCTSkipIf(AgentRegistry.shared.rules["claude-code"] == nil, "bundled rules not loaded")
+        let app = try self.app
+        let primary = try XCTUnwrap(app.controller)
+        let store = try XCTUnwrap(app.session).sessionStore
+        let screen = app.newScreen()
+        defer {
+            if app.controllers.contains(where: { $0 === screen }) { app.closeScreen(screen) }
+            primary.window?.makeKeyAndOrderFront(nil)
+            spin()
+        }
+        spin()
+        let pane = try XCTUnwrap(screen.model.allPanes.first as? Ghostty.SurfaceView)
+        let rules = try XCTUnwrap(AgentRegistry.shared.rules["claude-code"])
+        let record = AgentResumeRecord(agent: "claude-code", session: "a1b2c3d4")
+        pane.restoredAgentResume = record
+        pane.resumeOffer = try XCTUnwrap(ResumeOffer(
+            record: record, rules: rules, snapshot: { "" }, send: { _ in }))
+        let before = store.scheduleCount
+        pane.dismissResumeOffer()
+        XCTAssertGreaterThan(store.scheduleCount, before,
+                             "dismissing a pending resume offer must schedule an archive save")
     }
 
     /// A malformed record costs the record, never the pane or the layout around it.

@@ -103,9 +103,10 @@ final class RestoreImporterTests: XCTestCase {
 
     // MARK: Import
 
-    /// Ruling 2: the store deletes the file before anything is fed. The pane takes its content
-    /// before its surface exists, and the surface feeds it right after `ghostty_surface_new`.
-    func testFileIsDeletedBeforeContentIsFed() throws {
+    /// Valid restore files stay on disk across launch so a crash or forced reboot before the next
+    /// clean quit still restores the pane's history, and the marker line is never stacked because
+    /// it is only appended in memory at import time.
+    func testValidFileSurvivesImportWithoutStackingMarkersAcrossCrash() throws {
         let id = UUID()
         try store.write(Data("previous output".utf8), pane: id, encrypt: true)
         let output = RestoreImporter.restoredOutput(pane: id, store: store, contentEnabled: true,
@@ -114,12 +115,21 @@ final class RestoreImporterTests: XCTestCase {
         let appDelegate = try XCTUnwrap(NSApp.delegate as? AppDelegate)
         let pane = Ghostty.SurfaceView(try XCTUnwrap(appDelegate.ghostty.app), baseConfig: nil,
                                        uuid: id, restoredOutput: output) { payload, _ in
-            XCTAssertTrue(self.store.files().isEmpty, "the file is gone before anything reaches the screen")
+            XCTAssertEqual(self.store.files().count, 1,
+                           "valid content file remains on disk as crash/reboot fallback")
             fed = payload
         }
         XCTAssertNotNil(pane.surface)
         XCTAssertEqual(fed, RestoreImporter.payload(content: Data("previous output".utf8),
                                                      restoredAt: restoredAt, directoryGone: false))
+
+        // Simulate a forced reboot before a clean quit: reading again produces only one marker.
+        let later = restoredAt.addingTimeInterval(3600)
+        let secondText = try text(RestoreImporter.restoredOutput(
+            pane: id, store: store, contentEnabled: true, directoryGone: false, now: later))
+        XCTAssertTrue(secondText.contains(RestoreText.marker(later)))
+        XCTAssertFalse(secondText.contains(RestoreText.marker(restoredAt)),
+                       "crash-relaunch must not stack duplicate Restored markers")
     }
 
     func testNothingStoredFeedsNothing() throws {

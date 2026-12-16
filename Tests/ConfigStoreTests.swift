@@ -46,6 +46,15 @@ final class ConfigStoreTests: XCTestCase {
         XCTAssertFalse(off.restoreAgentResume)
     }
 
+    func testConfirmSystemQuitParsing() {
+        XCTAssertTrue(ConfigStore.parse("").confirmSystemQuit, "system shutdown/restart confirms by default")
+        XCTAssertFalse(ConfigStore.parse("[general]\nconfirm-system-quit = false\n").confirmSystemQuit)
+        XCTAssertTrue(ConfigStore.parse("[general]\nconfirm-system-quit = true\n").confirmSystemQuit)
+        let bad = ConfigStore.parseDetailed("[general]\nconfirm-system-quit = maybe\n")
+        XCTAssertTrue(bad.settings.confirmSystemQuit, "unrecognized value keeps the default")
+        XCTAssertTrue(bad.diagnostics.contains { $0.id == "general.confirm-system-quit" })
+    }
+
     func testKeyComboParse() {
         XCTAssertEqual(KeyCombo.parse("cmd+shift+left"), KeyCombo(key: "left", [.command, .shift]))
         XCTAssertEqual(KeyCombo.parse("super+return"), KeyCombo(key: "return", .command))

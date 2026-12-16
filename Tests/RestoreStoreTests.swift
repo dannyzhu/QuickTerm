@@ -47,10 +47,22 @@ final class RestoreStoreTests: XCTestCase {
         XCTAssertEqual(store.take(pane: pane), text)
     }
 
-    func testTakeDeletesTheFile() throws {
+    func testTakeKeepsValidFileUntilRemovedOrReplaced() throws {
         let pane = UUID()
         try store.write(text, pane: pane, encrypt: true)
-        XCTAssertNotNil(store.take(pane: pane))
+        XCTAssertEqual(store.take(pane: pane), text)
+        XCTAssertEqual(store.take(pane: pane), text,
+                       "valid restore content survives an abnormal reboot before the next clean quit")
+        XCTAssertEqual(store.files().map(\.pathExtension), ["qtr"])
+
+        // If a redundant sibling `.vt` file exists next to a valid `.qtr`, `take` cleans up the
+        // redundant file while keeping the valid primary one.
+        let stray = dir.appendingPathComponent("\(pane.uuidString).vt")
+        try Data("stale plain".utf8).write(to: stray)
+        XCTAssertEqual(store.take(pane: pane), text)
+        XCTAssertEqual(store.files().map(\.pathExtension), ["qtr"])
+
+        store.remove(pane: pane)
         XCTAssertNil(store.take(pane: pane))
         XCTAssertTrue(store.files().isEmpty)
     }

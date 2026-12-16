@@ -233,6 +233,9 @@ enum ConfigStore {
         /// UI language (`[general] language`): auto (follow the system) | en | zh.
         /// **UI only**: the program logs and the quickterm CLI are always English.
         var language: String = "auto"
+        /// `[general] confirm-system-quit`: whether macOS logout, restart or shutdown still asks
+        /// for confirmation when panes are open (on by default).
+        var confirmSystemQuit: Bool = true
         var themeName: String?
         var workspaces: Int = 5
         /// Terminal padding inside a pane, in pt, injected as the engine's window-padding-x/y.
@@ -395,6 +398,7 @@ enum ConfigBindings {
 
     static let table: [String: Write] = [
         "general.language": { v, s in v.stringValue.map { s.language = $0 } },
+        "general.confirm-system-quit": { v, s in v.boolValue.map { s.confirmSystemQuit = $0 } },
         "appearance.theme": { v, s in s.themeName = v.stringValue },
         "appearance.pane-opacity": { v, s in v.doubleValue.map { s.paneOpacity = $0 } },
         "appearance.active-opacity": { v, s in v.doubleValue.map { s.activeOpacity = $0 } },

@@ -425,4 +425,87 @@ final class AgentResumeTests: XCTestCase {
         XCTAssertEqual(surfaceB.agentResumeRecord,
                        AgentResumeRecord(agent: "antigravity", session: sessionB))
     }
+
+    // MARK: Unconsumed ResumeOffer carry-forward across clean quits
+
+    private func attachPendingOffer(to surface: Ghostty.SurfaceView,
+                                    record: AgentResumeRecord,
+                                    rules: AgentRules) throws {
+        surface.restoredAgentResume = record
+        surface.resumeOffer = try XCTUnwrap(ResumeOffer(
+            record: record, rules: rules, snapshot: { "" }, send: { _ in }))
+    }
+
+    func testCaptureCarriesForwardUnconsumedResumeOfferAcrossCleanQuit() throws {
+        let rules = try AgentRules.parse(Self.claude)
+        let untouched = try pane()
+        untouched.pwd = NSTemporaryDirectory()
+        let record = AgentResumeRecord(agent: "claude-code", session: "a1b2c3d4")
+        try attachPendingOffer(to: untouched, record: record, rules: rules)
+
+        let dismissed = try pane()
+        dismissed.pwd = NSTemporaryDirectory()
+        try attachPendingOffer(to: dismissed, record: AgentResumeRecord(agent: "claude-code", session: "e5f6a7b8"),
+                               rules: rules)
+        dismissed.dismissResumeOffer()
+
+        let accepted = try pane()
+        accepted.pwd = NSTemporaryDirectory()
+        try attachPendingOffer(to: accepted, record: AgentResumeRecord(agent: "claude-code", session: "c9d0e1f2"),
+                               rules: rules)
+        accepted.acceptResumeOffer()
+        defer { accepted.dismissResumeOffer() }
+
+        AgentResume.capture(into: [untouched, dismissed, accepted], enabled: true, statuses: [:]) {
+            ProcessScan.Result(byPane: [:])
+        }
+        XCTAssertEqual(untouched.agentResumeRecord, record,
+                       "an untouched pane with an active ResumeOffer carries its record across a clean quit")
+        XCTAssertNil(dismissed.agentResumeRecord, "a dismissed offer is not carried forward")
+        XCTAssertNil(accepted.agentResumeRecord, "an accepted offer without a live agent is not carried forward")
+    }
+
+    func testCaptureDropsCarriedOfferWhenConflictingWithLiveAgent() throws {
+        let rules = try AgentRules.parse(Self.claude)
+        let untouchedSession = try pane()
+        untouchedSession.pwd = NSTemporaryDirectory()
+        try attachPendingOffer(to: untouchedSession,
+                               record: AgentResumeRecord(agent: "claude-code", session: "a1b2c3d4"),
+                               rules: rules)
+
+        let liveResumed = try pane()
+        liveResumed.pwd = NSTemporaryDirectory()
+
+        let untouchedLatest = try pane()
+        untouchedLatest.pwd = "/tmp/shared-dir"
+        try attachPendingOffer(to: untouchedLatest,
+                               record: AgentResumeRecord(agent: "claude-code", session: nil),
+                               rules: rules)
+
+        let liveSameDir = try pane()
+        liveSameDir.pwd = "/tmp/./shared-dir/"
+
+        AgentResume.capture(
+            into: [untouchedSession, liveResumed, untouchedLatest, liveSameDir],
+            enabled: true,
+            statuses: [
+                liveResumed.id: status(session: "a1b2c3d4"),
+                liveSameDir.id: status(session: "f0e1d2c3"),
+            ]
+        ) {
+            ProcessScan.Result(byPane: [
+                liveResumed.id: self.running("claude-code", pid: 101),
+                liveSameDir.id: self.running("claude-code", pid: 102),
+            ])
+        }
+
+        XCTAssertEqual(liveResumed.agentResumeRecord,
+                       AgentResumeRecord(agent: "claude-code", session: "a1b2c3d4"))
+        XCTAssertNil(untouchedSession.agentResumeRecord,
+                     "a carried session offer yields when another pane is actively running that session")
+        XCTAssertEqual(liveSameDir.agentResumeRecord,
+                       AgentResumeRecord(agent: "claude-code", session: "f0e1d2c3"))
+        XCTAssertNil(untouchedLatest.agentResumeRecord,
+                     "a carried latest offer is dropped when the same agent is running in that directory")
+    }
 }

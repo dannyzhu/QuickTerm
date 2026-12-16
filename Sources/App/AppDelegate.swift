@@ -1,4 +1,5 @@
 import AppKit
+import CoreServices
 import GhosttyKit
 import OSLog
 import SwiftUI
@@ -312,12 +313,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         !Self.isRunningTests
     }
 
+    /// True when macOS (loginwindow / LaunchServices) is terminating applications for logout,
+    /// restart, shutdown, or Quit All (`kAEQuitApplication` carrying `kAEQuitReason`). Showing a
+    /// modal confirmation here stalls unattended reboots (such as macOS system upgrades) until the
+    /// system force-kills the process before `applicationWillTerminate` can export session state.
+    static func isSystemTerminationEvent(_ event: NSAppleEventDescriptor?) -> Bool {
+        guard let event,
+              event.eventClass == AEEventClass(kCoreEventClass),
+              event.eventID == AEEventID(kAEQuitApplication),
+              let reason = event.paramDescriptor(forKeyword: AEKeyword(kAEQuitReason))
+        else { return false }
+        // AppleEvents does not coerce between `typeEnumerated` and `typeType`, so check both.
+        let code = reason.enumCodeValue != 0 ? reason.enumCodeValue : reason.typeCodeValue
+        switch code {
+        case OSType(kAEShutDown),
+             OSType(kAERestart),
+             OSType(kAELogOut),
+             OSType(kAEReallyLogOut),
+             OSType(kAEQuitAll):
+            return true
+        default:
+            return false
+        }
+    }
+
     /// Quit semantics (from the user, 2026-09-04): with panes open, confirm; with none, quit
     /// straight away. A relaunch the user asked the updater for (Install and Relaunch, Restart
     /// Now) is Sparkle terminating the app on their behalf: no confirmation in front of it.
+    /// System logout/restart/shutdown also confirms by default (`[general] confirm-system-quit =
+    /// true`), unless the user opted out with `confirm-system-quit = false`.
     /// Both the Cmd+Q menu item and the engine's quit action go through here.
-    static func shouldConfirmQuit(openPaneCount: Int, relaunchRequested: Bool) -> Bool {
-        !relaunchRequested && openPaneCount > 0
+    static func shouldConfirmQuit(openPaneCount: Int,
+                                  relaunchRequested: Bool,
+                                  systemTermination: Bool = false,
+                                  confirmSystemQuit: Bool = true) -> Bool {
+        guard !relaunchRequested, openPaneCount > 0 else { return false }
+        if systemTermination && !confirmSystemQuit { return false }
+        return true
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -325,15 +357,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // A pane that is still fading out has already been closed; it does not count as open.
         for controller in controllers { controller.flushPendingCloses() }
         let open = screens.allPanes.count
-        guard Self.shouldConfirmQuit(openPaneCount: open,
-                                     relaunchRequested: session?.updates.relaunchRequested ?? false)
+        let systemTermination = Self.isSystemTerminationEvent(
+            NSAppleEventManager.shared().currentAppleEvent)
+        guard Self.shouldConfirmQuit(
+            openPaneCount: open,
+            relaunchRequested: session?.updates.relaunchRequested ?? false,
+            systemTermination: systemTermination,
+            confirmSystemQuit: session?.settings.confirmSystemQuit ?? true)
         else { return .terminateNow }
+
+        // Checkpoint before blocking in `runModal()`: if macOS force-kills QuickTerm while an
+        // unattended reboot confirmation is open, scrollback and active agent resume records are
+        // already safely on disk.
+        if !Self.isRunningTests { session?.checkpointBeforeQuitConfirmation() }
+
         let alert = NSAlert()
         alert.messageText = L("window.quit.title")
         alert.informativeText = Lp("window.quit.detail", count: open, open)
         alert.addButton(withTitle: L("window.button.quit"))
         alert.addButton(withTitle: L("window.button.cancel"))
-        return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
+        if alert.runModal() == .alertFirstButtonReturn {
+            // Re-arm so `applicationWillTerminate` captures any output that arrived while the
+            // modal dialog was on screen.
+            if !Self.isRunningTests { session?.cancelQuitExport() }
+            return .terminateNow
+        }
+        if !Self.isRunningTests { session?.rollbackCancelledQuitExport() }
+        return .terminateCancel
     }
 
     func applicationWillTerminate(_ notification: Notification) {

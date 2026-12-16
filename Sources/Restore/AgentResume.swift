@@ -17,10 +17,9 @@ struct AgentResumeRecord: Codable, Equatable {
 enum AgentResume {
     /// Set by `AppSession.exportRestoreContentOnce` right after the quit-time capture, before both
     /// quit paths' final `saveNow()`. Cleared only by `AppSession.cancelQuitExport`, when a screen
-    /// is opened after closing the last one did not end the process. Until
-    /// it is set, no save writes an `agentResume` key: a debounced save mid-run would otherwise
-    /// write a record that a crash or force quit leaves in the archive, offering at the next
-    /// launch an agent nobody proved was running at quit (spec decision 13).
+    /// is opened after closing the last one did not end the process. While false, mid-run saves
+    /// never encode `agentResumeRecord` (they only preserve an unconsumed `ResumeOffer`'s
+    /// `pendingRestoredAgentResume`, so a forced reboot before user interaction does not drop it).
     @MainActor static var quitSaveStarted = false
 
     /// Spec decision 16: `^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$`, ASCII only. The first character
@@ -110,10 +109,11 @@ enum AgentResume {
     }
 
     /// Quit-time capture: set every pane's `agentResumeRecord` from this moment's statuses and one
-    /// process scan. Every pane is cleared first, so a record decoded at launch never survives a
-    /// quit at which its agent was no longer running. With `enabled` off (`[restore]
-    /// agent-resume = false`) or no panes the scan is not run; when it cannot run (detection
-    /// off) nothing is kept, because nothing proves the agent was still there.
+    /// process scan, while carrying forward unconsumed `ResumeOffer`s on untouched restored panes
+    /// unless superseded or conflicted. Every pane is cleared first, so a record whose offer was
+    /// already consumed or whose agent exited never survives a quit. With `enabled` off (`[restore]
+    /// agent-resume = false`) or no panes the scan is not run; when it cannot run (detection off)
+    /// nothing is kept.
     @MainActor
     static func capture(into panes: [Ghostty.SurfaceView], enabled: Bool,
                         statuses: [UUID: AgentStatus], scan: () -> ProcessScan.Result?) {
@@ -135,8 +135,63 @@ enum AgentResume {
                 }
             }
         }
-        let found = records(statuses: statuses, running: result.byPane,
+        var found = records(statuses: statuses, running: result.byPane,
                             programRunning: programRunning, directories: directories)
+
+        func standardized(_ path: String) -> String { (path as NSString).standardizingPath }
+        func isAgentRunning(_ agent: String, in paneID: UUID) -> Bool {
+            !(result.byPane[paneID]?.byRule[agent]?.isEmpty ?? true)
+                || (programRunning[paneID]?.contains(agent) ?? false)
+        }
+        func hasAnyRunningAgent(in paneID: UUID) -> Bool {
+            !(result.byPane[paneID]?.byRule.isEmpty ?? true)
+                || !(programRunning[paneID]?.isEmpty ?? true)
+        }
+
+        // Carry forward unconsumed resume offers on untouched panes so a clean restart before the
+        // user clicks or types into a restored pane does not drop its resume button.
+        var pendingCandidates: [(paneID: UUID, record: AgentResumeRecord)] = []
+        for pane in panes where found[pane.id] == nil && !hasAnyRunningAgent(in: pane.id) {
+            guard let pending = pane.pendingRestoredAgentResume else { continue }
+            guard !RestoreImporter.directoryGone(saved: directories[pane.id], hasAgentRecord: true) else {
+                continue
+            }
+            if let session = pending.session, !isValidSessionID(session) { continue }
+            pendingCandidates.append((pane.id, pending))
+        }
+
+        for candidate in pendingCandidates {
+            let record = candidate.record
+            if let session = record.session {
+                let claimedByLive = found.values.contains {
+                    $0.agent == record.agent && $0.session == session
+                }
+                guard !claimedByLive else { continue }
+                let duplicates = pendingCandidates.filter {
+                    $0.paneID != candidate.paneID
+                        && $0.record.agent == record.agent
+                        && $0.record.session == session
+                }
+                guard duplicates.isEmpty else { continue }
+                found[candidate.paneID] = record
+            } else {
+                guard let dir = directories[candidate.paneID].map(standardized) else { continue }
+                let sharingLive = panes.contains { other in
+                    other.id != candidate.paneID
+                        && isAgentRunning(record.agent, in: other.id)
+                        && directories[other.id].map(standardized) == dir
+                }
+                guard !sharingLive else { continue }
+                let sharingPending = pendingCandidates.contains { other in
+                    other.paneID != candidate.paneID
+                        && other.record.agent == record.agent
+                        && directories[other.paneID].map(standardized) == dir
+                }
+                guard !sharingPending else { continue }
+                found[candidate.paneID] = record
+            }
+        }
+
         for pane in panes { pane.agentResumeRecord = found[pane.id] }
     }
 }

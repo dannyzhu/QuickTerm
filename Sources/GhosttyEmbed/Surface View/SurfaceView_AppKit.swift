@@ -57,8 +57,9 @@ extension Ghostty {
         /// by a save made after that capture (`AgentResume.quitSaveStarted`).
         var agentResumeRecord: AgentResumeRecord?
         /// QuickTerm: the record this pane was decoded with, i.e. what the previous quit captured.
-        /// Read by the resume offer; **never encoded**, so a save during this run cannot carry the
-        /// previous launch's record into an archive that a crash then leaves behind.
+        /// Read by the resume offer and persisted across mid-run saves while its offer remains
+        /// unconsumed (`pendingRestoredAgentResume`), then cleared as soon as the offer is
+        /// accepted, dismissed by input, or superseded by a live agent.
         var restoredAgentResume: AgentResumeRecord?
 
         /// QuickTerm: the resume button this pane shows in its agent band, built at decode time
@@ -66,6 +67,12 @@ extension Ghostty {
         /// the first keystroke and when an agent status appears in the pane.
         var resumeOffer: ResumeOffer? {
             willSet { objectWillChange.send() }
+        }
+        /// QuickTerm: the decoded resume record while its resume button is still visible and
+        /// unconsumed in the agent band. Nil once accepted, dismissed by input, or superseded by a
+        /// live agent status.
+        var pendingRestoredAgentResume: AgentResumeRecord? {
+            resumeOffer != nil ? restoredAgentResume : nil
         }
         /// QuickTerm: the offer that was clicked and may still be waiting for the shell. Kept so a
         /// keystroke or a new agent before the send can still call it off.
@@ -2179,9 +2186,14 @@ extension Ghostty {
             try container.encode(id.uuidString, forKey: .uuid)
             try container.encode(title, forKey: .title)
             try container.encode(titleFromTerminal != nil, forKey: .isUserSetTitle)
-            // Only a quit-time save writes a record: one written mid-run would outlive a crash.
+            // Quit saves write what `AgentResume.capture` just proved is running (or carried
+            // forward). Mid-run saves write only a still-unconsumed `ResumeOffer`, so a forced
+            // reboot or crash after a display reflow / layout save does not wipe an offer the user
+            // has not answered yet.
             if AgentResume.quitSaveStarted {
                 try container.encodeIfPresent(agentResumeRecord, forKey: .agentResume)
+            } else if (NSApp.delegate as? AppDelegate)?.session?.settings.restoreAgentResume != false {
+                try container.encodeIfPresent(pendingRestoredAgentResume, forKey: .agentResume)
             }
         }
     }
@@ -2764,6 +2776,7 @@ extension Ghostty.SurfaceView {
     /// ready (`ResumeOffer.accept`).
     func acceptResumeOffer() {
         guard let offer = resumeOffer else { return }
+        let hadPendingRecord = pendingRestoredAgentResume != nil
         let record = restoredAgentResume
         resumeOffer = nil
         restoredAgentResume = nil
@@ -2772,17 +2785,20 @@ extension Ghostty.SurfaceView {
         }
         acceptedResumeOffer = offer
         offer.accept()
+        if hadPendingRecord { archiveDidChange.send() }
     }
 
     /// Take the offer away, and call off a clicked one that has not sent yet.
     func dismissResumeOffer() {
         guard resumeOffer != nil || acceptedResumeOffer != nil else { return }
+        let hadPendingRecord = pendingRestoredAgentResume != nil
         resumeOffer?.dismiss()
         acceptedResumeOffer?.dismiss()
         // Only a visible button needs the band redrawn.
         if resumeOffer != nil { resumeOffer = nil }
         acceptedResumeOffer = nil
         restoredAgentResume = nil
+        if hadPendingRecord { archiveDidChange.send() }
     }
 
     /// Whether a key event delivered to this pane answers the resume offer. Every key without

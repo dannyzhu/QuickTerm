@@ -91,7 +91,7 @@ enum ConfigSection: String, CaseIterable, Codable {
             """
         case .restore:
             """
-            重启后恢复每个终端 pane 的输出。内容存在 ~/Library/Application Support/QuickTerm/restore/，下次启动读一次就删。
+            重启后恢复每个终端 pane 的输出。内容存在 ~/Library/Application Support/QuickTerm/restore/，退出时刷新、关闭 pane 时删除。
             """
         case .keybinds:
             """
@@ -131,7 +131,7 @@ enum ConfigSection: String, CaseIterable, Codable {
         case .restore:
             """
             Bring back each terminal pane's output after a relaunch. Content is kept in
-            ~/Library/Application Support/QuickTerm/restore/ and deleted when the next launch reads it.
+            ~/Library/Application Support/QuickTerm/restore/, refreshed on quit and deleted when a pane closes.
             """
         case .keybinds:
             """
@@ -596,6 +596,10 @@ enum ConfigSchema {
                                      "zh-hant": "zh", "zh-tw": "zh",
                                      "en-us": "en", "en_us": "en", "en-gb": "en",
                                      "system": "auto"]),
+        ConfigKeySpec(.general, "confirm-system-quit", .bool, default: .bool(true),
+                      labelZH: "系统重启/关机时确认退出", labelEN: "Confirm quit on system shutdown",
+                      helpZH: "系统注销、重启或关机时，若有打开的 pane 是否弹窗确认（默认 true；弹窗前会先保存会话与输出，即使无人值守升级超时强杀也不会丢历史；false = 系统终止时直接保存并退出）",
+                      helpEN: "ask before quitting when macOS logs out, restarts or shuts down with panes open (default true; session and scrollback are checkpointed before the dialog so an unattended upgrade force-kill still loses nothing; false = save and quit without prompting on system termination)"),
 
         // MARK: [appearance]
         ConfigKeySpec(.appearance, "theme", .string, default: .string("tokyo-night"),

@@ -4,21 +4,23 @@ import GhosttyKit
 
 /// **Launch-time import of a pane's previous output** (session restore, spec decisions 5, 6, 20).
 ///
-/// A pane decoded from the session archive takes its content file (read once: the store deletes
-/// it before decrypting), and the engine receives that content as program output, followed by
-/// one dim, localized marker line, so the old text sits above the fresh shell and is never read
-/// as new output. When the pane offered an agent resume but its directory is gone, one more line
-/// says the conversation cannot be resumed here.
+/// A pane decoded from the session archive reads its content file (valid files remain on disk as a
+/// crash fallback until replaced at the next clean quit or removed when the pane closes), and the
+/// engine receives that content as program output, followed by one dim, localized marker line
+/// appended in memory only, so the old text sits above the fresh shell and is never read as new
+/// output. When the pane offered an agent resume but its directory is gone, one more line says the
+/// conversation cannot be resumed here.
 @MainActor
 enum RestoreImporter {
     private static let reset = "\u{1b}[0m"
     private static let dim = "\u{1b}[2m"
 
-    /// The take half, run before the surface exists: the file is deleted here, so whatever is fed
-    /// later can never be fed again by a launch that crashes on the way. nil means feed nothing.
+    /// The read half, run before the surface exists. Valid files stay in `store` as a crash
+    /// fallback (the marker line is appended in memory only and never written back to the file, so
+    /// a crash loop cannot stack duplicate markers). nil means feed nothing.
     ///
     /// Ruling: with `[restore] content = false` nothing reaches the screen, not even the
-    /// directory line; a stray file is still removed so no content outlives the launch.
+    /// directory line; any stored file for the pane is removed immediately.
     static func restoredOutput(pane: UUID, store: RestoreStore, contentEnabled: Bool,
                                directoryGone: Bool, now: Date = Date()) -> Data? {
         guard contentEnabled else {

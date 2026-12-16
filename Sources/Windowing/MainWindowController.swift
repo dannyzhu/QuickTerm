@@ -801,8 +801,11 @@ final class MainWindowController: BaseTerminalController {
             let changes: AnyPublisher<Void, Never>
             if let terminal = pane as? Ghostty.SurfaceView {
                 // dropFirst: the value at subscription time is not a "change". removeDuplicates:
-                // most shells emit OSC 7 at every prompt.
-                changes = terminal.$pwd.dropFirst().removeDuplicates().map { _ in () }.eraseToAnyPublisher()
+                // most shells emit OSC 7 at every prompt. `archiveDidChange` fires when an
+                // unconsumed resume offer is accepted or dismissed so `state.json` drops it.
+                changes = terminal.$pwd.dropFirst().removeDuplicates().map { _ in () }
+                    .merge(with: terminal.archiveDidChange)
+                    .eraseToAnyPublisher()
             } else {
                 changes = pane.archiveDidChange.eraseToAnyPublisher()
             }
@@ -1185,6 +1188,7 @@ final class MainWindowController: BaseTerminalController {
             (pane as? BrowserPaneView)?.paneWillClose()
             // A clicked resume offer still waiting for the shell must never type into a closed pane.
             (pane as? Ghostty.SurfaceView)?.dismissResumeOffer()
+            discardRestoreContentIfClosing(pane)
         }
         // Tear the view hierarchy down explicitly: the panes are held strongly by SwiftUI's view
         // tree, so AppKit keeping the window object around a little longer keeps every shell on
@@ -2661,6 +2665,7 @@ final class MainWindowController: BaseTerminalController {
         guard paneList.contains(view) else { return }   // Already removed by another path
         let wasFocused = paneHoldsFocus(view)
         // Dropping the reference lets SurfaceView.deinit release the surface.
+        discardRestoreContentIfClosing(view)
         removeFromActiveLayout(view)
         // Focus has usually been handed over in beginClose; if it is still on the closing pane (the
         // successor was itself closed in the meantime) catch it once more here.
@@ -2715,6 +2720,7 @@ final class MainWindowController: BaseTerminalController {
         // Computed before the removal: afterwards the sibling relationship is gone.
         let successor = explicit ?? closeSuccessor(of: view)
         // Dropping the reference lets SurfaceView.deinit release the surface.
+        discardRestoreContentIfClosing(view)
         removeFromActiveLayout(view)
         // The window stays after the last pane closes (RootView shows the "new terminal" hint) and
         // the app does not quit; quitting is only triggered by Cmd+Q or the menu (and
@@ -2724,6 +2730,14 @@ final class MainWindowController: BaseTerminalController {
         if !paneList.isEmpty, wasFocused, let next = successor ?? paneList.first {
             requestFocus(to: next)
         }
+    }
+
+    /// Delete a closed pane's stored restore content during normal operation. Once the final
+    /// quit export has written the restore directory (`session.restoreExported`), window teardown
+    /// must leave those freshly exported files intact. Never call from move/detach paths.
+    private func discardRestoreContentIfClosing(_ view: PaneView) {
+        guard !session.restoreExported else { return }
+        session.restoreStore?.remove(pane: view.id)
     }
 
     /// Find the pane in any workspace and remove it (for the active workspace use
@@ -2736,6 +2750,7 @@ final class MainWindowController: BaseTerminalController {
         forgetFileManagerSession(view)
         (view as? BrowserPaneView)?.paneWillClose()
         (view as? Ghostty.SurfaceView)?.dismissResumeOffer()
+        discardRestoreContentIfClosing(view)
         if let idx = model.floating.firstIndex(where: { $0.pane === view }) {
             model.floating.remove(at: idx)
             if floatingDrag?.pane === view {
@@ -2800,6 +2815,8 @@ final class MainWindowController: BaseTerminalController {
     @objc private func ghosttyDidCloseSurface(_ notification: Foundation.Notification) {
         guard let view = notification.object as? PaneView, owns(view) else { return }
         if view === model.scratchpadSurface {
+            (view as? Ghostty.SurfaceView)?.dismissResumeOffer()
+            discardRestoreContentIfClosing(view)
             model.scratchpadVisible = false
             model.scratchpadSurface = nil
             return

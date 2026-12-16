@@ -368,7 +368,11 @@ final class AppSession {
     /// Write every terminal pane's screen to the restore store, and record which agent each pane
     /// offers to resume, at most once per process. Both quit paths call it before their final
     /// `sessionStore.saveNow()`, which writes the records into the archive.
-    func exportRestoreContentOnce() {
+    func exportRestoreContentOnce(
+        statuses: [UUID: AgentStatus]? = nil,
+        scan: (() -> ProcessScan.Result?)? = nil,
+        readVT: ((Ghostty.SurfaceView, Int) -> Data?)? = nil
+    ) {
         guard !restoreExported, let restoreStore else { return }
         restoreExported = true
         let panes = RestoreExporter.terminalPanes(of: screens.controllers)
@@ -378,15 +382,20 @@ final class AppSession {
             }
         }
         // Spec decision 13: one synchronous scan, so only an agent still running now is offered.
-        // A test host never walks the real process table.
-        AgentResume.capture(into: panes, enabled: settings.restoreAgentResume,
-                            statuses: AgentRegistry.shared.allStatuses) {
-            AppDelegate.isRunningTests ? nil : ProcessScanner.shared.scanSynchronously()
+        // A test host never walks the real process table unless a test injects `scan`.
+        AgentResume.capture(
+            into: panes,
+            enabled: settings.restoreAgentResume,
+            statuses: statuses ?? AgentRegistry.shared.allStatuses
+        ) {
+            if let scan { return scan() }
+            return AppDelegate.isRunningTests ? nil : ProcessScanner.shared.scanSynchronously()
         }
         // The callers' next step is the final `saveNow()`: from here on a save writes the records.
         AgentResume.quitSaveStarted = true
         RestoreExporter.export(panes: panes, settings: settings, store: restoreStore) { pane, lines in
-            pane.exportVT(maxLines: lines)
+            if let readVT { return readVT(pane, lines) }
+            return pane.exportVT(maxLines: lines)
         }
     }
 
@@ -394,11 +403,38 @@ final class AppSession {
     /// exports before the app is committed to quitting, and the app keeps running when another
     /// window (the About panel, a Web Inspector) is still open. Clear both once-per-quit flags, so
     /// the real quit exports the panes that exist then, and saves made meanwhile write no
-    /// `agentResume` records (spec decision 13).
+    /// quit-captured `agentResume` records (spec decision 13).
     func cancelQuitExport() {
         guard restoreExported || AgentResume.quitSaveStarted else { return }
         restoreExported = false
         AgentResume.quitSaveStarted = false
+        for pane in RestoreExporter.terminalPanes(of: screens.controllers) {
+            pane.agentResumeRecord = nil
+        }
+    }
+
+    /// Export restore content, capture running-agent resume records, and flush `state.json`
+    /// ahead of a modal quit confirmation. With `[general] confirm-system-quit = true` (the
+    /// default), an unattended macOS upgrade or timed reboot can stall on `NSAlert.runModal()`
+    /// until `loginwindow` sends `SIGKILL`, bypassing `applicationWillTerminate`; checkpointing
+    /// first guarantees neither scrollback nor active agent resume offers are lost.
+    func checkpointBeforeQuitConfirmation(
+        statuses: [UUID: AgentStatus]? = nil,
+        scan: (() -> ProcessScan.Result?)? = nil,
+        readVT: ((Ghostty.SurfaceView, Int) -> Data?)? = nil
+    ) {
+        exportRestoreContentOnce(statuses: statuses, scan: scan, readVT: readVT)
+        sessionStore.saveNow()
+    }
+
+    /// Undo a pre-confirmation quit checkpoint after the user clicks Cancel: disarm the
+    /// once-per-quit flags, clear transient quit-captured `agentResumeRecord`s (leaving any
+    /// unconsumed launch-time `ResumeOffer` intact), and rewrite `state.json` back to mid-run
+    /// state so a later crash after an agent exits cannot offer a stale quit capture.
+    func rollbackCancelledQuitExport() {
+        guard restoreExported || AgentResume.quitSaveStarted else { return }
+        cancelQuitExport()
+        sessionStore.saveNow()
     }
 
     /// The process-level half: the keybinding table, the global browser pane settings, the
@@ -437,6 +473,11 @@ final class AppSession {
         // Spec decision 11: `[restore] content = false` deletes the stored content now, not at the
         // next quit. After the diagnostic log, so a failure to delete can be logged.
         if let restoreStore { RestoreExporter.applyContentSetting(settings, store: restoreStore) }
+        if !settings.restoreAgentResume {
+            for pane in screens.allPanes {
+                (pane as? Ghostty.SurfaceView)?.dismissResumeOffer()
+            }
+        }
         // The agent registry reads its switches from here too, and never from the config file.
         var agents = AgentSettings(settings)
         // A test host must not edit anybody's ~/.claude/settings.json, so the one setting that

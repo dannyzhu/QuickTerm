@@ -252,4 +252,183 @@ final class RestoreExporterTests: XCTestCase {
         XCTAssertEqual(RestoreExporter.tail(Data("abcdefgh".utf8), maxBytes: 3), Data("fgh".utf8),
                        "no newline in the window: a plain byte cut")
     }
+
+    // MARK: Pane close and screen close cleanup
+
+    func testClosingPaneRemovesRestoreFileButMovingDoesNot() throws {
+        let app = try XCTUnwrap(NSApp.delegate as? AppDelegate)
+        let registry = ScreenRegistry()
+        let session = AppSession(screens: registry, themeManager: ThemeManager(),
+                                 stateURL: dir.appendingPathComponent("state.json"),
+                                 restoreDirectory: dir, restoreKeyStore: MemoryRestoreKeyStore())
+        let controller = MainWindowController(
+            ghostty: app.ghostty, session: session, screen: NSScreen.main, index: 1,
+            restoring: false, id: UUID(), restoredFrame: nil, restoredDisplayFrame: nil,
+            inheritedDirectory: nil)
+        registry.add(controller)
+        defer {
+            controller.window?.close()
+            registry.remove(controller)
+            session.controlServer.stop()
+            AgentResume.quitSaveStarted = false
+            ControlEventBus.shared.attach(screens: app.screens)
+        }
+        let restoreStore = try XCTUnwrap(session.restoreStore)
+        let first = try XCTUnwrap(controller.model.allPanes.first as? Ghostty.SurfaceView)
+        let second = controller.newSurface(workingDirectory: NSTemporaryDirectory())
+        XCTAssertTrue(controller.insertNewPane(second))
+        let third = controller.newSurface(workingDirectory: NSTemporaryDirectory())
+        XCTAssertTrue(controller.insertNewPane(third))
+
+        try restoreStore.write(content(first), pane: first.id, encrypt: true)
+        try restoreStore.write(content(second), pane: second.id, encrypt: true)
+        try restoreStore.write(content(third), pane: third.id, encrypt: true)
+
+        // Moving a pane to another workspace or detaching it must NOT delete its restore file.
+        controller.requestFocus(to: first)
+        controller.moveFocusedPane(to: 1)
+        XCTAssertEqual(restoreStore.take(pane: first.id), content(first),
+                       "moving a pane across workspaces keeps its restore file")
+
+        XCTAssertTrue(controller.controlDetach(first))
+        XCTAssertEqual(restoreStore.take(pane: first.id), content(first),
+                       "detaching a pane for a move keeps its restore file")
+
+        // Closing a pane removes its restore file while leaving siblings intact.
+        controller.switchWorkspace(0)
+        controller.closePane(second, confirmIfNeeded: false, animated: false)
+        controller.flushPendingCloses()
+        XCTAssertNil(restoreStore.take(pane: second.id), "closing a pane deletes its restore file")
+        XCTAssertEqual(restoreStore.take(pane: third.id), content(third), "sibling restore file stays")
+
+        // Closing via removeFromAnyWorkspace also deletes the restore file.
+        controller.removeFromAnyWorkspace(third)
+        XCTAssertNil(restoreStore.take(pane: third.id))
+        XCTAssertEqual(restoreStore.take(pane: first.id), content(first))
+    }
+
+    func testWindowCloseDeletesRestoreFilesUnlessQuitExportAlreadyRan() throws {
+        let app = try XCTUnwrap(NSApp.delegate as? AppDelegate)
+        let registry = ScreenRegistry()
+        let session = AppSession(screens: registry, themeManager: ThemeManager(),
+                                 stateURL: dir.appendingPathComponent("state.json"),
+                                 restoreDirectory: dir, restoreKeyStore: MemoryRestoreKeyStore())
+        let firstScreen = MainWindowController(
+            ghostty: app.ghostty, session: session, screen: NSScreen.main, index: 1,
+            restoring: false, id: UUID(), restoredFrame: nil, restoredDisplayFrame: nil,
+            inheritedDirectory: nil)
+        let secondScreen = MainWindowController(
+            ghostty: app.ghostty, session: session, screen: NSScreen.main, index: 2,
+            restoring: false, id: UUID(), restoredFrame: nil, restoredDisplayFrame: nil,
+            inheritedDirectory: nil)
+        registry.add(firstScreen)
+        registry.add(secondScreen)
+        defer {
+            firstScreen.window?.close()
+            secondScreen.window?.close()
+            registry.remove(firstScreen)
+            registry.remove(secondScreen)
+            session.controlServer.stop()
+            AgentResume.quitSaveStarted = false
+            ControlEventBus.shared.attach(screens: app.screens)
+        }
+        let restoreStore = try XCTUnwrap(session.restoreStore)
+        let paneA = try XCTUnwrap(firstScreen.model.allPanes.first as? Ghostty.SurfaceView)
+        let paneB = try XCTUnwrap(secondScreen.model.allPanes.first as? Ghostty.SurfaceView)
+        try restoreStore.write(content(paneA), pane: paneA.id, encrypt: false)
+        try restoreStore.write(content(paneB), pane: paneB.id, encrypt: false)
+
+        // Closing a non-last screen mid-run (`restoreExported == false`) deletes its panes' files.
+        firstScreen.window?.close()
+        registry.remove(firstScreen)
+        XCTAssertNil(restoreStore.take(pane: paneA.id),
+                     "closing a screen mid-run deletes its panes' restore files")
+        XCTAssertEqual(restoreStore.take(pane: paneB.id), content(paneB))
+
+        // After quit export (`restoreExported == true`), closing the last screen keeps exported files.
+        session.exportRestoreContentOnce()
+        try restoreStore.write(content(paneB), pane: paneB.id, encrypt: false)
+        secondScreen.window?.close()
+        registry.remove(secondScreen)
+        XCTAssertEqual(restoreStore.take(pane: paneB.id), content(paneB),
+                       "teardown after quit export must not delete freshly exported files")
+    }
+
+    /// Even with `[general] confirm-system-quit = true` (the default), checkpointing before
+    /// `NSAlert.runModal()` ensures an unattended OS-upgrade `SIGKILL` during the modal dialog
+    /// preserves both scrollback and running-agent resume records, while clicking Cancel rolls
+    /// `state.json` back to clean mid-run state (keeping only unconsumed launch-time offers).
+    func testPreConfirmationCheckpointSurvivesForceKillAndRollsBackOnCancel() throws {
+        try XCTSkipIf(AgentRegistry.shared.rules["claude-code"] == nil
+            || AgentRegistry.shared.rules["codex"] == nil, "bundled rules not loaded")
+        let app = try XCTUnwrap(NSApp.delegate as? AppDelegate)
+        let registry = ScreenRegistry()
+        let stateURL = dir.appendingPathComponent("state.json")
+        let session = AppSession(screens: registry, themeManager: ThemeManager(),
+                                 stateURL: stateURL,
+                                 restoreDirectory: dir.appendingPathComponent("restore", isDirectory: true),
+                                 restoreKeyStore: MemoryRestoreKeyStore())
+        let controller = MainWindowController(
+            ghostty: app.ghostty, session: session, screen: NSScreen.main, index: 1,
+            restoring: false, id: UUID(), restoredFrame: nil, restoredDisplayFrame: nil,
+            inheritedDirectory: nil)
+        registry.add(controller)
+        defer {
+            controller.window?.close()
+            registry.remove(controller)
+            session.controlServer.stop()
+            AgentResume.quitSaveStarted = false
+            ControlEventBus.shared.attach(screens: app.screens)
+        }
+        let restoreStore = try XCTUnwrap(session.restoreStore)
+        let livePane = try XCTUnwrap(controller.model.allPanes.first as? Ghostty.SurfaceView)
+        livePane.pwd = NSTemporaryDirectory()
+        let pendingPane = controller.newSurface(workingDirectory: NSTemporaryDirectory())
+        pendingPane.pwd = NSTemporaryDirectory()
+        XCTAssertTrue(controller.insertNewPane(pendingPane))
+
+        let codexRules = try XCTUnwrap(AgentRegistry.shared.rules["codex"])
+        let pendingRecord = AgentResumeRecord(agent: "codex", session: "b2c3d4e5")
+        pendingPane.restoredAgentResume = pendingRecord
+        pendingPane.resumeOffer = try XCTUnwrap(ResumeOffer(
+            record: pendingRecord, rules: codexRules, snapshot: { "" }, send: { _ in }))
+
+        let liveRecord = AgentResumeRecord(agent: "claude-code", session: "a1b2c3d4")
+        let liveStatus = AgentStatus(agent: "claude-code", name: "Claude Code", state: .idle,
+                                     since: Date(timeIntervalSince1970: 1_000),
+                                     evidence: .hook, sessionID: liveRecord.session)
+        session.checkpointBeforeQuitConfirmation(
+            statuses: [livePane.id: liveStatus],
+            scan: { ProcessScan.Result(byPane: [livePane.id: AgentPresence(byRule: ["claude-code": [101]])]) },
+            readVT: { pane, _ in self.content(pane) }
+        )
+
+        // Simulate SIGKILL while the quit confirmation alert is on screen: disk already has both
+        // panes' scrollback and both agent resume records.
+        XCTAssertEqual(restoreStore.take(pane: livePane.id), content(livePane))
+        XCTAssertEqual(restoreStore.take(pane: pendingPane.id), content(pendingPane))
+        let checkpointState = try XCTUnwrap(SessionStore.decode(try Data(contentsOf: stateURL)))
+        let checkpointPanes = checkpointState.windows[0].layouts[0].paneList.compactMap { $0 as? Ghostty.SurfaceView }
+        let checkpointByID = Dictionary(uniqueKeysWithValues: checkpointPanes.map { ($0.id, $0) })
+        XCTAssertEqual(checkpointByID[livePane.id]?.restoredAgentResume, liveRecord,
+                       "live running agent is checkpointed to disk before runModal()")
+        XCTAssertEqual(checkpointByID[pendingPane.id]?.restoredAgentResume, pendingRecord,
+                       "unconsumed ResumeOffer is also carried forward in the pre-alert checkpoint")
+
+        // Simulate clicking Cancel: quit flags disarm, transient live capture is cleared, and
+        // `state.json` is rewritten back to mid-run state (still preserving pendingPane's offer).
+        session.rollbackCancelledQuitExport()
+        XCTAssertFalse(session.restoreExported)
+        XCTAssertFalse(AgentResume.quitSaveStarted)
+        XCTAssertNil(livePane.agentResumeRecord)
+        XCTAssertNil(pendingPane.agentResumeRecord)
+
+        let rolledBackState = try XCTUnwrap(SessionStore.decode(try Data(contentsOf: stateURL)))
+        let rolledBackPanes = rolledBackState.windows[0].layouts[0].paneList.compactMap { $0 as? Ghostty.SurfaceView }
+        let rolledBackByID = Dictionary(uniqueKeysWithValues: rolledBackPanes.map { ($0.id, $0) })
+        XCTAssertNil(rolledBackByID[livePane.id]?.restoredAgentResume,
+                     "cancelled quit must not leave a transient live agent capture in state.json")
+        XCTAssertEqual(rolledBackByID[pendingPane.id]?.restoredAgentResume, pendingRecord,
+                       "cancelling quit preserves an unconsumed launch-time ResumeOffer in state.json")
+    }
 }

@@ -1,13 +1,17 @@
 import CryptoKit
 import Foundation
 
-/// **Per-pane screen content kept between launches: private, and read exactly once.**
+/// **Per-pane screen content kept between launches: private, and crash-safe.**
 ///
 /// One file per pane, `<pane uuid>.qtr` (encrypted) or `<pane uuid>.vt` (plain, when the user
 /// turned encryption off). A `.qtr` file is the magic `QTR1` followed by an AES-GCM combined box.
 ///
-/// - **Read-once.** `take` deletes the file *before* it decrypts, so a crash while restoring can
-///   never replay the same content on every launch, and a file that fails to open is gone too.
+/// - **Crash-safe.** `take` keeps a valid file on disk after decoding it, so a crash, force quit,
+///   or multi-stage OS upgrade reboot before the next clean quit does not lose scrollback. Files
+///   are replaced or pruned at clean quit (`write` / `prune`), removed when their pane or screen
+///   closes (`remove`), or deleted immediately when `[restore] content = false` (`removeAll`).
+///   Unreadable, non-regular, oversized, missing-key, wrong-key or corrupt files are still
+///   unlinked immediately on read.
 /// - **Never through a link.** Every open uses `O_NOFOLLOW`; a symlink in the directory is
 ///   removed (the link, not its target) and treated as a dropped file.
 /// - **Private.** Directory `0700`, files `0600`, directory excluded from backups on every write.
@@ -134,20 +138,32 @@ final class RestoreStore {
 
     // MARK: Read
 
-    /// The stored content, once. Any failure returns nil and logs why; the file is gone either way.
+    /// Read the stored content for `pane`. Valid files stay on disk as a crash/forced-reboot
+    /// fallback until replaced on clean quit or removed when the pane closes; any unreadable,
+    /// non-regular, oversized, undecryptable or corrupt file is unlinked immediately and returns nil.
     func take(pane: UUID) -> Data? {
         var result: Data?
         for ext in ["qtr", "vt"] {
             let file = url(pane, ext: ext)
-            guard let raw = readAndDelete(file, pane: pane) else { continue }
-            if result != nil { continue }
-            result = decode(raw, encrypted: ext == "qtr", pane: pane)
+            if result != nil {
+                // A valid primary file already decoded; remove any redundant sibling format.
+                unlink(file.path)
+                continue
+            }
+            guard let raw = readRaw(file, pane: pane) else { continue }
+            if let decoded = decode(raw, encrypted: ext == "qtr", pane: pane) {
+                result = decoded
+            } else {
+                unlink(file.path)
+            }
         }
         return result
     }
 
-    /// Open without following links, read, then delete. nil when absent or unreadable.
-    private func readAndDelete(_ file: URL, pane: UUID) -> Data? {
+    /// Open without following links and read into memory. Unlinks and returns nil when unreadable,
+    /// non-regular, oversized or failed to read; leaves a readable regular file on disk for the
+    /// caller to validate.
+    private func readRaw(_ file: URL, pane: UUID) -> Data? {
         // O_NONBLOCK: opening a FIFO for reading would otherwise block the main thread at launch.
         // The fstat below rejects anything that is not a regular file.
         let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
@@ -173,10 +189,9 @@ final class RestoreStore {
         }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         let data = try? handle.readToEnd()
-        // Delete before anything can fail or crash.
-        unlink(file.path)
         try? handle.close()
         guard let data else {
+            unlink(file.path)
             Self.drop(pane, "read failed")
             return nil
         }
