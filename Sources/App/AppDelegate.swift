@@ -196,6 +196,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 EngineOverlay.urlOverride = stateDir.appendingPathComponent("engine-overlay.conf")
                 BrowserExtensionManager.storeDirectoryOverride =
                     stateDir.appendingPathComponent("Extensions", isDirectory: true)
+                ZModemPreferences.overrideFileURL =
+                    stateDir.appendingPathComponent("zmodem-preferences.json")
             }
             if let logURL = overrides.logURL
                 ?? overrides.stateURL?.deletingLastPathComponent().appendingPathComponent("diagnostics.log") {

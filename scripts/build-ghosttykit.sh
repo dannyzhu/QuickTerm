@@ -125,6 +125,9 @@ def archs(path):
     return r.stdout.split() if r.returncode == 0 else []
 def has_init(path):
     return " T _ghostty_init" in subprocess.run(["nm", path], capture_output=True, text=True).stdout
+def obj_count(path):
+    out = subprocess.run(["ar", "-t", path], capture_output=True, text=True).stdout
+    return sum(1 for m in out.splitlines() if m.endswith(".o"))
 def platform(path):
     # Mach-O LC_BUILD_VERSION platform: 1 = macOS, 2 = iOS, 7 = iOS simulator, ...; the universal
     # target also builds iOS slices whose arm64 archives share macOS names, so filter by platform
@@ -139,6 +142,20 @@ def platform(path):
     return 0
 fat_archs = archs(fat)
 assert fat_archs, f"cannot determine archs: {fat}"
+cache = os.path.join(ghostty, ".zig-cache")
+newest = {}   # (archive name, arch) → newest (cache may keep several opt-level/target copies)
+for root, _, files in os.walk(cache):
+    for f in files:
+        if f.endswith(".a") and "ghostty-fat" not in f:
+            p = os.path.join(root, f)
+            pa = archs(p)
+            if len(pa) != 1: continue   # skip universal (lipo) archives, take single-arch ones
+            if platform(p) != 1: continue   # macOS only (iOS/simulator slices share names)
+            for a in pa:
+                k = (f, a)
+                if k not in newest or os.path.getmtime(p) > os.path.getmtime(newest[k]):
+                    newest[k] = p
+expected = {a: sum(obj_count(p) for (_, arch), p in newest.items() if arch == a) for a in fat_archs}
 with tempfile.TemporaryDirectory() as tmp:
     thins = {}
     for a in fat_archs:
@@ -148,23 +165,10 @@ with tempfile.TemporaryDirectory() as tmp:
         else:
             subprocess.run(["cp", fat, thin], check=True)
         thins[a] = thin
-    need = [a for a, t in thins.items() if not has_init(t)]
+    need = [a for a, t in thins.items() if not has_init(t) or (expected[a] > 0 and obj_count(t) < expected[a])]
     if not need:
         print("archive ok:", fat_archs); sys.exit(0)
     print("repacking archs (libtool dropped members):", need)
-    cache = os.path.join(ghostty, ".zig-cache")
-    newest = {}   # (archive name, arch) → newest (cache may keep several opt-level/target copies)
-    for root, _, files in os.walk(cache):
-        for f in files:
-            if f.endswith(".a") and "ghostty-fat" not in f:
-                p = os.path.join(root, f)
-                pa = archs(p)
-                if len(pa) != 1: continue   # skip universal (lipo) archives, take single-arch ones
-                if platform(p) != 1: continue   # macOS only (iOS/simulator slices share names)
-                for a in pa:
-                    k = (f, a)
-                    if k not in newest or os.path.getmtime(p) > os.path.getmtime(newest[k]):
-                        newest[k] = p
     for a in need:
         objs = []
         d0 = os.path.join(tmp, f"x-{a}"); os.makedirs(d0)
@@ -180,6 +184,7 @@ with tempfile.TemporaryDirectory() as tmp:
         subprocess.run(["ar", "qc", out] + objs, check=True)
         subprocess.run(["ranlib", out], check=True)
         assert has_init(out), f"{a}: _ghostty_init still missing after repack"
+        assert obj_count(out) == expected[a], f"{a}: expected {expected[a]} objs, got {obj_count(out)}"
         thins[a] = out
     if len(thins) > 1:
         subprocess.run(["lipo", "-create"] + [thins[a] for a in fat_archs] + ["-output", fat], check=True)

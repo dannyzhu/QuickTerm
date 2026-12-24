@@ -1,0 +1,40 @@
+/* ZMODEM (sz / rz) transfer overlay, file panels, and error messages. */
+
+"zmodem.panel.download.prompt" = "下载到此目录";
+"zmodem.panel.download.message" = "选择通过 ZMODEM (sz) 接收文件的保存目录";
+"zmodem.panel.upload.prompt" = "上传";
+"zmodem.panel.upload.message" = "选择要通过 ZMODEM (rz) 上传的一个或多个文件";
+
+"zmodem.status.selecting-upload" = "选择上传文件";
+"zmodem.status.selecting-download" = "选择下载目录";
+"zmodem.status.connecting-upload" = "正在准备上传…";
+"zmodem.status.connecting-download" = "正在准备下载…";
+"zmodem.status.uploading" = "正在上传文件";
+"zmodem.status.downloading" = "正在下载文件";
+"zmodem.status.uploading-multi" = "正在上传文件（%1$@ / %2$@）";
+"zmodem.status.downloading-multi" = "正在下载文件（%1$@ / %2$@）";
+"zmodem.status.upload-completed" = "上传完成";
+"zmodem.status.download-completed" = "下载完成";
+"zmodem.status.upload-failed" = "上传失败";
+"zmodem.status.download-failed" = "下载失败";
+
+"zmodem.action.cancel" = "取消";
+"zmodem.action.reveal" = "在 Finder 中显示";
+"zmodem.action.close" = "关闭";
+
+"zmodem.field.path" = "路径：%1$@";
+"zmodem.field.size-of-total" = "已传输 %1$@ / 共 %2$@";
+"zmodem.field.size-only" = "已传输 %1$@";
+
+"zmodem.hint.selecting-upload" = "等待选择要上传的文件…";
+"zmodem.hint.selecting-download" = "等待选择保存目录…";
+"zmodem.hint.connecting" = "正在与远端协商 ZMODEM 传输…";
+
+"zmodem.error.connection-closed" = "终端连接在传输完成前已断开。";
+"zmodem.error.cannot-read-file" = "无法读取文件“%1$@”。";
+"zmodem.error.no-regular-files" = "未选择可读取的普通文件。";
+"zmodem.error.remote-cancelled" = "远端已取消传输。";
+"zmodem.error.cannot-write-file" = "无法在所选目录中创建文件“%1$@”。";
+"zmodem.error.disk-write-failed" = "写入文件“%1$@”到磁盘失败。";
+"zmodem.error.remote-skipped" = "远端跳过了“%1$@”（远端可能已存在同名文件，可使用 rz -y 覆盖）。";
+"zmodem.error.timeout" = "等待远端响应超时，传输已中止。";

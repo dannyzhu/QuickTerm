@@ -682,6 +682,10 @@ enum ConfigSchema {
                       labelZH: "自动重载 Ghostty 配置", labelEN: "Watch Ghostty config",
                       helpZH: "保存 Ghostty 配置文件（~/.config/ghostty/config 等）后自动重新加载，已打开的 pane 也会更新；关掉后改为手动按 Cmd+Shift+,",
                       helpEN: "reload the Ghostty config file (~/.config/ghostty/config etc.) as soon as it is saved, open panes included; off = reload by hand with Cmd+Shift+,"),
+        ConfigKeySpec(.terminal, "zmodem", .bool, default: .bool(true),
+                      labelZH: "ZMODEM 文件传输 (sz/rz)", labelEN: "ZMODEM file transfer (sz/rz)",
+                      helpZH: "识别终端里的 sz / rz（ZMODEM）握手，弹出目录/文件选择框并在 pane 浮层显示上传下载进度；关掉后原样透传字节流",
+                      helpEN: "detect sz / rz (ZMODEM) handshakes in terminal panes, prompt for the download directory or upload files, and show a transfer overlay; off = pass bytes through untouched"),
 
         // MARK: [browser]
         ConfigKeySpec(.browser, "home", .string, default: .string("https://www.google.com"),

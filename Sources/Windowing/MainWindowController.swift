@@ -239,7 +239,8 @@ final class MainWindowController: BaseTerminalController {
     /// belongs to the program).
     @discardableResult
     func clearFocusedTerminal() -> Bool {
-        clearTarget?.surfaceModel?.perform(action: "clear_screen") == true
+        if clearTarget?.isZModemLocked == true { return true }
+        return clearTarget?.surfaceModel?.perform(action: "clear_screen") == true
     }
 
     /// Whether the focused pane is on the floating layer

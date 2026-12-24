@@ -225,6 +225,15 @@ extension Ghostty {
         /// True when the surface should show a highlight effect (e.g., when presented via goto_split).
         @Published private(set) var highlighted: Bool = false
 
+        /// QuickTerm: active ZMODEM (`sz` / `rz`) transfer state for this pane, or nil when idle.
+        @Published private(set) var zmodemState: ZModemTransferState?
+
+        /// QuickTerm: coordinator bridging Ghostty's ZMODEM PTY tap to `ZModemSession` and UI.
+        private var zmodemController: ZModemPaneController?
+
+        /// QuickTerm: true while this pane is locked for a ZMODEM transfer or undismissed error.
+        var isZModemLocked: Bool { zmodemState?.locksPaneInteraction == true }
+
         // An initial size to request for a window. This will only affect
         // then the view is moved to a new window.
         var initialSize: NSSize?
@@ -269,7 +278,7 @@ extension Ghostty {
         // QuickTerm: before the shell reports OSC 7, inherit the directory we started it with
         // rather than nil (which would silently open a new terminal in $HOME).
         override var workingDirectory: String? { pwd ?? initialWorkingDirectory }
-        override var wantsConfirmClose: Bool { needsConfirmQuit }
+        override var wantsConfirmClose: Bool { needsConfirmQuit || isZModemLocked }
         override func encodePayload(to encoder: Encoder) throws { try encode(to: encoder) }
 
         // Returns true if quit confirmation is required for this surface to
@@ -547,6 +556,11 @@ extension Ghostty {
             }
             self.surfaceModel = Ghostty.Surface(cSurface: surface)
 
+            // QuickTerm: install the ZMODEM PTY tap callback on this surface.
+            let zmodem = ZModemPaneController(surfaceView: self)
+            zmodem.install(on: surface)
+            self.zmodemController = zmodem
+
             // QuickTerm (session restore): the previous output and its marker go in now, on the
             // main thread, synchronously after ghostty_surface_new returns. The engine has already
             // started the shell on its IO thread inside ghostty_surface_new, so "before the shell
@@ -575,6 +589,18 @@ extension Ghostty {
         }
 
         deinit {
+            // QuickTerm: detach ZMODEM callback and release bridge before Ghostty frees the surface.
+            let rawSurface = self.surface
+            let zmodem = self.zmodemController
+            self.zmodemController = nil
+            if let zmodem {
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { zmodem.uninstall(from: rawSurface) }
+                } else if let rawSurface, let opaque = ghostty_surface_clear_zmodem_callback(rawSurface) {
+                    Unmanaged<ZModemCallbackBridge>.fromOpaque(opaque).release()
+                }
+            }
+
             // unregister first: no engine callback may recover this view from here on
             Ghostty.App.unregisterLive(self)
             // Remove all of our notificationcenter subscriptions
@@ -605,7 +631,41 @@ extension Ghostty {
         /// QuickTerm: Cmd+F. The engine's own `start_search` opens the bar (or, when it is already
         /// open, posts `ghosttySearchFocus` so the field takes focus again).
         override func showFindBar() {
+            guard !isZModemLocked else { return }
             _ = surfaceModel?.perform(action: "start_search")
+        }
+
+        // MARK: - ZMODEM (QuickTerm)
+
+        @MainActor
+        func updateZModemState(_ state: ZModemTransferState?) {
+            zmodemState = state
+        }
+
+        @MainActor
+        func setZModemEnabled(_ enabled: Bool) {
+            guard let surface = self.surface else { return }
+            zmodemController?.setEnabled(enabled, on: surface)
+        }
+
+        @MainActor
+        func cancelZModemTransfer() {
+            zmodemController?.cancelTransfer()
+        }
+
+        @MainActor
+        func dismissZModemOverlay() {
+            zmodemController?.dismissOverlay()
+        }
+
+        @MainActor
+        func revealZModemDownloadInFinder() {
+            zmodemController?.revealDownloadInFinder()
+        }
+
+        @MainActor
+        func setZModemCardHovered(_ hovered: Bool) {
+            zmodemController?.setCardHovered(hovered)
         }
 
         override func focusDidChange(_ focused: Bool) {
@@ -863,6 +923,10 @@ extension Ghostty {
         }
 
         private func localEventLeftMouseDown(_ event: NSEvent) -> NSEvent? {
+            // QuickTerm: never intercept clicks while the ZMODEM overlay is visible, so clicking
+            // Cancel / Show in Finder / Close works on the first click even on an unfocused pane.
+            if zmodemState != nil { return event }
+
             // We only want to process events that are on this window.
             guard let window,
                   event.window != nil,
@@ -1137,6 +1201,7 @@ extension Ghostty {
         private(set) var scrollCountForTesting = 0
 
         override func mouseDown(with event: NSEvent) {
+            guard !isZModemLocked else { return }
             guard let surface = self.surface else { return }
             currentDragIsRectangular = event.modifierFlags.contains(.option)
             let mods = Ghostty.ghosttyMods(event.modifierFlags)
@@ -1145,6 +1210,7 @@ extension Ghostty {
         }
 
         override func mouseUp(with event: NSEvent) {
+            guard !isZModemLocked else { return }
             // If this mouse-up corresponds to a focus-only click transfer,
             // suppress it so we don't emit a release without a press.
             if suppressNextLeftMouseUp {
@@ -1169,6 +1235,7 @@ extension Ghostty {
         }
 
         override func otherMouseDown(with event: NSEvent) {
+            guard !isZModemLocked else { return }
             guard let surface = self.surface else { return }
             let mods = Ghostty.ghosttyMods(event.modifierFlags)
             let button = Ghostty.Input.MouseButton(fromNSEventButtonNumber: event.buttonNumber)
@@ -1176,6 +1243,7 @@ extension Ghostty {
         }
 
         override func otherMouseUp(with event: NSEvent) {
+            guard !isZModemLocked else { return }
             guard let surface = self.surface else { return }
             let mods = Ghostty.ghosttyMods(event.modifierFlags)
             let button = Ghostty.Input.MouseButton(fromNSEventButtonNumber: event.buttonNumber)
@@ -1183,6 +1251,7 @@ extension Ghostty {
         }
 
         override func rightMouseDown(with event: NSEvent) {
+            guard !isZModemLocked else { return }
             guard let surface = self.surface else { return super.rightMouseDown(with: event) }
 
             refreshSelectionUnwrapSnapshot(rectangular: false)
@@ -1205,6 +1274,7 @@ extension Ghostty {
         }
 
         override func rightMouseUp(with event: NSEvent) {
+            guard !isZModemLocked else { return }
             guard let surface = self.surface else { return super.rightMouseUp(with: event) }
 
             let mods = Ghostty.ghosttyMods(event.modifierFlags)
@@ -1330,6 +1400,7 @@ extension Ghostty {
         }
 
         override func scrollWheel(with event: NSEvent) {
+            guard !isZModemLocked else { return }
             guard let surfaceModel else { return }
 
             var x = event.scrollingDeltaX
@@ -1354,6 +1425,7 @@ extension Ghostty {
         }
 
         override func pressureChange(with event: NSEvent) {
+            guard !isZModemLocked else { return }
             guard let surface = self.surface else { return }
 
             // Notify Ghostty first. We do this because this will let Ghostty handle
@@ -1374,6 +1446,22 @@ extension Ghostty {
         }
 
         override func keyDown(with event: NSEvent) {
+            // QuickTerm: dismiss a completed ZMODEM toast on the first keystroke and let the key
+            // reach the shell; block all terminal keys while transferring or showing an error.
+            if let zmodemState {
+                switch zmodemState.phase {
+                case .completed:
+                    dismissZModemOverlay()
+                case .failed:
+                    if event.keyCode == 53 || event.keyCode == 36 || event.keyCode == 76 {
+                        dismissZModemOverlay()
+                    }
+                    return
+                case .selectingPath, .connecting, .transferring:
+                    return
+                }
+            }
+
             // Session restore: the user typing into the pane answers the resume offer (spec
             // decision 19). Before anything else, so even a key the engine swallows counts. A
             // Command shortcut (Cmd+C on the restored screen) is not typing, unless it pastes.
@@ -1528,6 +1616,7 @@ extension Ghostty {
         }
 
         override func keyUp(with event: NSEvent) {
+            guard !isZModemLocked else { return }
             _ = keyAction(GHOSTTY_ACTION_RELEASE, event: event)
         }
 
@@ -1567,6 +1656,7 @@ extension Ghostty {
         /// that return `false` hand the event back to AppKit, where it becomes a menu shortcut —
         /// ⌘C, ⌘N — and a menu shortcut is not an answer typed into the pane.
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            guard !isZModemLocked else { return false }
             // We only care about key down events. It might not even be possible
             // to receive any other event type here.
             guard event.type == .keyDown else { return false }
@@ -1690,6 +1780,7 @@ extension Ghostty {
         }
 
         override func flagsChanged(with event: NSEvent) {
+            guard !isZModemLocked else { return }
             let mod: UInt32
             switch event.keyCode {
             case 0x39: mod = GHOSTTY_MODS_CAPS.rawValue
@@ -1763,6 +1854,7 @@ extension Ghostty {
         }
 
         override func quickLook(with event: NSEvent) {
+            guard !isZModemLocked else { return }
             guard let surface = self.surface else { return super.quickLook(with: event) }
 
             // Grab the text under the cursor
@@ -1792,6 +1884,7 @@ extension Ghostty {
         }
 
         override func menu(for event: NSEvent) -> NSMenu? {
+            guard !isZModemLocked else { return nil }
             // We only support right-click menus
             switch event.type {
             case .rightMouseDown:
@@ -1911,6 +2004,7 @@ extension Ghostty {
         }
 
         @IBAction func paste(_ sender: Any?) {
+            guard !isZModemLocked else { return }
             noteResumeOfferPaste()
             guard let surface = self.surface else { return }
             let action = "paste_from_clipboard"
@@ -1920,6 +2014,7 @@ extension Ghostty {
         }
 
         @IBAction func pasteAsPlainText(_ sender: Any?) {
+            guard !isZModemLocked else { return }
             noteResumeOfferPaste()
             guard let surface = self.surface else { return }
             let action = "paste_from_clipboard"
@@ -1929,6 +2024,7 @@ extension Ghostty {
         }
 
         @IBAction func pasteSelection(_ sender: Any?) {
+            guard !isZModemLocked else { return }
             noteResumeOfferPaste()
             guard let surface = self.surface else { return }
             let action = "paste_from_selection"
@@ -1949,6 +2045,7 @@ extension Ghostty {
         }
 
         @IBAction func find(_ sender: Any?) {
+            guard !isZModemLocked else { return }
             guard let surface = self.surface else { return }
             let action = "start_search"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
@@ -1957,6 +2054,7 @@ extension Ghostty {
         }
 
         @IBAction func selectionForFind(_ sender: Any?) {
+            guard !isZModemLocked else { return }
             guard let surface = self.surface else { return }
             let action = "search_selection"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
@@ -1997,6 +2095,7 @@ extension Ghostty {
         }
 
         @IBAction func toggleReadonly(_ sender: Any?) {
+            guard !isZModemLocked else { return }
             guard let surface = self.surface else { return }
             let action = "toggle_readonly"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
@@ -2033,6 +2132,7 @@ extension Ghostty {
         }
 
         @objc func resetTerminal(_ sender: Any) {
+            guard !isZModemLocked else { return }
             guard let surface = self.surface else { return }
             let action = "reset"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
@@ -2055,6 +2155,7 @@ extension Ghostty {
         }
 
         @IBAction func changeTitle(_ sender: Any) {
+            guard !isZModemLocked else { return }
             promptTitle()
         }
 
@@ -2352,6 +2453,7 @@ extension Ghostty.SurfaceView: NSTextInputClient {
     }
 
     func insertText(_ string: Any, replacementRange: NSRange) {
+        guard !isZModemLocked else { return }
         // We must have an associated event
         guard NSApp.currentEvent != nil else { return }
         guard let surfaceModel else { return }
@@ -2385,6 +2487,7 @@ extension Ghostty.SurfaceView: NSTextInputClient {
     /// 1. Prevents an audible NSBeep for unimplemented actions.
     /// 2. Allows us to properly encode super+key input events that we don't handle
     override func doCommand(by selector: Selector) {
+        guard !isZModemLocked else { return }
         // If we are being processed by performKeyEquivalent with a command binding,
         // we send it back through the event system so it can be encoded.
         if let lastPerformKeyEvent,
@@ -2527,6 +2630,16 @@ extension Ghostty.SurfaceView: NSServicesMenuRequestor {
 
 extension Ghostty.SurfaceView: NSMenuItemValidation {
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if isZModemLocked {
+            switch item.action {
+            case #selector(paste), #selector(pasteAsPlainText), #selector(pasteSelection),
+                 #selector(resetTerminal), #selector(find), #selector(selectionForFind),
+                 #selector(toggleReadonly), #selector(changeTitle):
+                return false
+            default:
+                break
+            }
+        }
         switch item.action {
         case #selector(pasteSelection):
             let pb = NSPasteboard.ghosttySelection
@@ -2572,6 +2685,7 @@ extension Ghostty.SurfaceView {
     ]
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        guard !isZModemLocked else { return [] }
         guard let types = sender.draggingPasteboard.types else { return [] }
 
         // If the dragging object contains none of our types then we return none.
@@ -2586,6 +2700,7 @@ extension Ghostty.SurfaceView {
     }
 
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        guard !isZModemLocked else { return false }
         let pb = sender.draggingPasteboard
 
         let content: String?

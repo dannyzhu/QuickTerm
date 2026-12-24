@@ -1,0 +1,746 @@
+diff --git a/include/ghostty.h b/include/ghostty.h
+index ee681bb24..4a9fd221f 100644
+--- a/include/ghostty.h
++++ b/include/ghostty.h
+@@ -1189,6 +1189,24 @@ void ghostty_set_window_background_blur(ghostty_app_t, void*);
+ // Benchmark API, if available.
+ bool ghostty_benchmark_cli(const char*, const char*);
+ 
++// QuickTerm ZMODEM PTY tap API.
++typedef enum {
++  GHOSTTY_ZMODEM_START = 0,
++  GHOSTTY_ZMODEM_DATA = 1,
++  GHOSTTY_ZMODEM_EOF = 2,
++} ghostty_zmodem_event_e;
++
++typedef void (*ghostty_zmodem_cb)(void* userdata,
++                                  ghostty_zmodem_event_e event,
++                                  const uint8_t* ptr,
++                                  size_t len);
++
++void ghostty_surface_set_zmodem_callback(ghostty_surface_t, ghostty_zmodem_cb, void*);
++void* ghostty_surface_clear_zmodem_callback(ghostty_surface_t);
++void ghostty_surface_set_zmodem_enabled(ghostty_surface_t, bool);
++int32_t ghostty_surface_zmodem_dup_fd(ghostty_surface_t);
++void ghostty_surface_zmodem_end(ghostty_surface_t, const uint8_t*, uintptr_t);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
+index 93467dafc..e2a2081fe 100644
+--- a/src/apprt/embedded.zig
++++ b/src/apprt/embedded.zig
+@@ -1742,6 +1742,49 @@ pub const CAPI = struct {
+         surface.draw();
+     }
+ 
++    /// Install a ZMODEM PTY tap callback on the surface.
++    export fn ghostty_surface_set_zmodem_callback(
++        surface: *Surface,
++        cb: ?@import("../termio/zmodem.zig").Callback,
++        userdata: ?*anyopaque,
++    ) void {
++        _ = surface.core_surface.io.zmodem.setCallback(cb, userdata);
++    }
++
++    /// Clear the ZMODEM PTY tap callback and return the previous userdata pointer.
++    export fn ghostty_surface_clear_zmodem_callback(
++        surface: *Surface,
++    ) ?*anyopaque {
++        return surface.core_surface.io.zmodem.clearCallback();
++    }
++
++    /// Enable or disable ZMODEM start-frame detection on the surface.
++    export fn ghostty_surface_set_zmodem_enabled(
++        surface: *Surface,
++        enabled: bool,
++    ) void {
++        surface.core_surface.io.zmodem.setEnabled(enabled);
++    }
++
++    /// Duplicate the surface's PTY master fd with FD_CLOEXEC for ZMODEM writes,
++    /// or return -1 if unavailable.
++    export fn ghostty_surface_zmodem_dup_fd(surface: *Surface) i32 {
++        return switch (surface.core_surface.io.backend) {
++            .exec => |*exec| exec.dupMasterFd() orelse -1,
++        };
++    }
++
++    /// Leave ZMODEM active mode and replay any unconsumed trailing bytes into
++    /// the terminal stream before normal reads resume.
++    export fn ghostty_surface_zmodem_end(
++        surface: *Surface,
++        ptr: ?[*]const u8,
++        len: usize,
++    ) void {
++        const trailing: []const u8 = if (ptr != null and len > 0) ptr.?[0..len] else &.{};
++        surface.core_surface.io.zmodem.end(&surface.core_surface.io, trailing);
++    }
++
+     /// Update the size of a surface. This will trigger resize notifications
+     /// to the pty and the renderer.
+     export fn ghostty_surface_set_size(surface: *Surface, w: u32, h: u32) void {
+diff --git a/src/termio/Exec.zig b/src/termio/Exec.zig
+index 9805fd3c4..7b27b508a 100644
+--- a/src/termio/Exec.zig
++++ b/src/termio/Exec.zig
+@@ -93,6 +93,17 @@ pub fn initTerminal(self: *Exec, term: *terminal.Terminal) void {
+     }) catch unreachable;
+ }
+ 
++/// Duplicate the pty master fd with FD_CLOEXEC so an external ZMODEM writer
++/// can write to the pty with poll(POLLOUT) backpressure off the main thread
++/// without referencing the surface pointer.
++pub fn dupMasterFd(self: *const Exec) ?i32 {
++    if (comptime builtin.os.tag == .windows or builtin.os.tag == .ios) return null;
++    const pty = self.subprocess.pty orelse return null;
++    const duped = Subprocess.c.fcntl(pty.master, Subprocess.c.F_DUPFD_CLOEXEC, @as(c_int, 0));
++    if (duped < 0) return null;
++    return @intCast(duped);
++}
++
+ pub fn threadEnter(
+     self: *Exec,
+     alloc: Allocator,
+@@ -586,6 +597,7 @@ pub const Config = struct {
+ const Subprocess = struct {
+     const c = @cImport({
+         @cInclude("errno.h");
++        @cInclude("fcntl.h");
+         @cInclude("signal.h");
+         @cInclude("unistd.h");
+     });
+@@ -1260,6 +1272,7 @@ pub const ReadThread = struct {
+     fn threadMainPosix(fd: posix.fd_t, io: *termio.Termio, quit: posix.fd_t) void {
+         // Always close our end of the pipe when we exit.
+         defer posix.close(quit);
++        defer io.zmodem.handleEof();
+ 
+         // Right now, on Darwin, `std.Thread.setName` can only name the current
+         // thread, and we have no way to get the current thread from within it,
+@@ -1299,7 +1312,7 @@ pub const ReadThread = struct {
+             .{ .fd = quit, .events = posix.POLL.IN, .revents = undefined },
+         };
+ 
+-        var buf: [1024]u8 = undefined;
++        var buf: [4096]u8 = undefined;
+         while (true) {
+             // We try to read from the file descriptor as long as possible
+             // to maximize performance. We only check the quit fd if the
+@@ -1335,7 +1348,7 @@ pub const ReadThread = struct {
+                 if (n == 0) break;
+ 
+                 // log.info("DATA: {d}", .{n});
+-                @call(.always_inline, termio.Termio.processOutput, .{ io, buf[0..n] });
++                io.zmodem.handleRead(io, buf[0..n]);
+             }
+ 
+             // Wait for data.
+diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
+index dcd0d8cf7..a171e2d4e 100644
+--- a/src/termio/Termio.zig
++++ b/src/termio/Termio.zig
+@@ -11,6 +11,7 @@ const ArenaAllocator = std.heap.ArenaAllocator;
+ const EnvMap = std.process.EnvMap;
+ const posix = std.posix;
+ const termio = @import("../termio.zig");
++const zmodem_mod = @import("zmodem.zig");
+ const StreamHandler = @import("stream_handler.zig").StreamHandler;
+ const terminalpkg = @import("../terminal/main.zig");
+ const xev = @import("../global.zig").xev;
+@@ -70,6 +71,9 @@ last_cursor_reset: ?std.time.Instant = null,
+ /// to keep track of any state or if its already been freed.
+ thread_enter_state: ?*ThreadEnterState = null,
+ 
++/// ZMODEM PTY byte-stream tap state (QuickTerm).
++zmodem: zmodem_mod.State = .{},
++
+ /// The state we need to keep around only until we enter the IO
+ /// thread. Then we can throw it all away.
+ const ThreadEnterState = struct {
+@@ -422,6 +426,7 @@ pub inline fn queueWrite(
+     data: []const u8,
+     linefeed: bool,
+ ) !void {
++    if (self.zmodem.isActive()) return;
+     try self.backend.queueWrite(self.alloc, td, data, linefeed);
+ }
+ 
+@@ -525,6 +530,7 @@ pub fn sizeReport(self: *Termio, td: *ThreadData, style: termio.Message.SizeRepo
+ }
+ 
+ fn sizeReportLocked(self: *Termio, td: *ThreadData, style: termio.Message.SizeReport) !void {
++    if (self.zmodem.isActive()) return;
+     const grid_size = self.size.grid();
+ 
+     // 1024 bytes should be enough for size report since report
+@@ -663,7 +669,7 @@ pub fn focusGained(self: *Termio, td: *ThreadData, focused: bool) !void {
+     self.renderer_state.mutex.unlock();
+ 
+     // If we have focus events enabled, we send the focus event.
+-    if (focus_event) {
++    if (focus_event and !self.zmodem.isActive()) {
+         const seq = if (focused) "\x1b[I" else "\x1b[O";
+         try self.queueWrite(td, seq, false);
+     }
+@@ -746,6 +752,7 @@ pub fn colorSchemeReport(self: *Termio, td: *ThreadData, force: bool) !void {
+ }
+ 
+ pub fn colorSchemeReportLocked(self: *Termio, td: *ThreadData, force: bool) !void {
++    if (self.zmodem.isActive()) return;
+     if (!force and !self.renderer_state.terminal.modes.get(.report_color_scheme)) {
+         return;
+     }
+diff --git a/src/termio/zmodem.zig b/src/termio/zmodem.zig
+new file mode 100644
+index 000000000..2026d7318
+--- /dev/null
++++ b/src/termio/zmodem.zig
+@@ -0,0 +1,546 @@
++//! ZMODEM PTY byte-stream tap for QuickTerm.
++//!
++//! Scans PTY output on the io-reader thread for a CRC-16-validated ZHEX
++//! ZRQINIT (00, remote `sz`) or ZRINIT (01, remote `rz`) header. Once matched,
++//! raw PTY bytes are diverted to the registered callback and normal VT
++//! processing (plus VT-initiated PTY writes) is paused until the host calls
++//! `end()`.
++const std = @import("std");
++const testing = std.testing;
++
++/// Sync with: ghostty_zmodem_event_e
++pub const Event = enum(c_int) {
++    start = 0,
++    data = 1,
++    eof = 2,
++};
++
++/// Sync with: ghostty_zmodem_cb
++pub const Callback = *const fn (
++    userdata: ?*anyopaque,
++    event: Event,
++    ptr: [*]const u8,
++    len: usize,
++) callconv(.c) void;
++
++/// Compute CRC-16/XMODEM (polynomial 0x1021, initial value 0x0000).
++pub fn crc16XModem(bytes: []const u8) u16 {
++    var crc: u16 = 0;
++    for (bytes) |b| {
++        crc ^= (@as(u16, b) << 8);
++        var bit: u4 = 0;
++        while (bit < 8) : (bit += 1) {
++            if ((crc & 0x8000) != 0) {
++                crc = (crc << 1) ^ 0x1021;
++            } else {
++                crc <<= 1;
++            }
++        }
++    }
++    return crc;
++}
++
++fn hexNibble(b: u8) ?u8 {
++    return switch (b) {
++        '0'...'9' => b - '0',
++        'a'...'f' => b - 'a' + 10,
++        'A'...'F' => b - 'A' + 10,
++        else => null,
++    };
++}
++
++fn verifyZHexHeader(buf: *const [20]u8) bool {
++    if (buf[0] != '*' or buf[1] != '*' or buf[2] != 0x18 or buf[3] != 'B') return false;
++    if (buf[18] != '\r') return false;
++    if (buf[19] != '\n' and buf[19] != 0x8A) return false;
++
++    var decoded: [7]u8 = undefined;
++    var j: usize = 0;
++    while (j < 7) : (j += 1) {
++        const hi = hexNibble(buf[4 + j * 2]) orelse return false;
++        const lo = hexNibble(buf[4 + j * 2 + 1]) orelse return false;
++        decoded[j] = (hi << 4) | lo;
++    }
++
++    // Only ZRQINIT (0x00, remote sz) and ZRINIT (0x01, remote rz) start a session.
++    if (decoded[0] != 0x00 and decoded[0] != 0x01) return false;
++
++    const expected = crc16XModem(decoded[0..5]);
++    const got = std.mem.readInt(u16, decoded[5..7], .big);
++    return expected == got;
++}
++
++/// Incremental, zero-allocation detector for 20-byte ZHEX ZRQINIT / ZRINIT frames.
++///
++/// Guarantees:
++/// - Lossless passthrough of every non-matching byte (including `**bold**` and
++///   prompts ending with `*` or `**`, which are never withheld across reads).
++/// - Matches frames split arbitrarily across read() boundaries, including splits
++///   between `*` and `*\x18B...` or `**` and `\x18B...`, and frames preceded by
++///   extra asterisks (`***\x18B...`).
++pub const Detector = struct {
++    buf: [20]u8 = undefined,
++    len: usize = 0,
++    flushed_prefix: u8 = 0,
++    trailing_stars: u8 = 0,
++
++    pub const Match = struct {
++        header: [20]u8,
++        rest: []const u8,
++    };
++
++    pub fn reset(self: *Detector) void {
++        self.len = 0;
++        self.flushed_prefix = 0;
++        self.trailing_stars = 0;
++    }
++
++    fn isExpectedAt(pos: usize, b: u8) bool {
++        return switch (pos) {
++            0, 1 => b == '*',
++            2 => b == 0x18,
++            3 => b == 'B',
++            4 => b == '0',
++            5 => b == '0' or b == '1',
++            6...17 => hexNibble(b) != null,
++            18 => b == '\r',
++            19 => b == '\n' or b == 0x8A,
++            else => false,
++        };
++    }
++
++    /// Feed a PTY read chunk. Any non-matching bytes are written to `passthrough`
++    /// (`passthrough.write([]const u8)`). Returns a `Match` if a valid start
++    /// frame completed inside `slice`, along with the unconsumed tail `rest`.
++    pub fn feed(self: *Detector, slice: []const u8, passthrough: anytype) ?Match {
++        if (slice.len == 0) return null;
++
++        // Fast path for normal terminal traffic with no `*` and no pending state.
++        if (self.len == 0 and self.trailing_stars == 0 and std.mem.indexOfScalar(u8, slice, '*') == null) {
++            passthrough.write(slice);
++            return null;
++        }
++
++        var plain_start: usize = 0;
++        var has_plain: bool = false;
++
++        var i: usize = 0;
++        while (i < slice.len) : (i += 1) {
++            const b = slice[i];
++
++            if (self.len == 0) {
++                if (self.trailing_stars == 2) {
++                    if (b == 0x18) {
++                        self.buf[0] = '*';
++                        self.buf[1] = '*';
++                        self.buf[2] = 0x18;
++                        self.len = 3;
++                        self.flushed_prefix = 2;
++                        self.trailing_stars = 0;
++                        continue;
++                    } else if (b == '*') {
++                        // Still have two trailing stars after flushing this one.
++                        passthrough.write(&[_]u8{'*'});
++                        continue;
++                    } else {
++                        self.trailing_stars = 0;
++                        plain_start = i;
++                        has_plain = true;
++                        continue;
++                    }
++                } else if (self.trailing_stars == 1) {
++                    if (b == '*') {
++                        self.buf[0] = '*';
++                        self.buf[1] = '*';
++                        self.len = 2;
++                        self.flushed_prefix = 1;
++                        self.trailing_stars = 0;
++                        continue;
++                    } else {
++                        self.trailing_stars = 0;
++                        plain_start = i;
++                        has_plain = true;
++                        continue;
++                    }
++                }
++
++                // len == 0 and trailing_stars == 0
++                if (b == '*') {
++                    if (has_plain and i > plain_start) {
++                        passthrough.write(slice[plain_start..i]);
++                    }
++                    has_plain = false;
++                    self.buf[0] = '*';
++                    self.len = 1;
++                    self.flushed_prefix = 0;
++                } else if (!has_plain) {
++                    plain_start = i;
++                    has_plain = true;
++                }
++                continue;
++            }
++
++            // len > 0: extending candidate in self.buf
++            if (self.len == 2 and b == '*') {
++                // Triple asterisk: flush one `*` and keep candidate as `**`.
++                passthrough.write(&[_]u8{'*'});
++                continue;
++            }
++
++            if (isExpectedAt(self.len, b)) {
++                self.buf[self.len] = b;
++                self.len += 1;
++                if (self.len == 20) {
++                    if (verifyZHexHeader(&self.buf)) {
++                        const header = self.buf;
++                        self.reset();
++                        return .{
++                            .header = header,
++                            .rest = slice[i + 1 ..],
++                        };
++                    } else {
++                        // Bad CRC: flush only bytes not already flushed.
++                        if (self.len > self.flushed_prefix) {
++                            passthrough.write(self.buf[self.flushed_prefix..self.len]);
++                        }
++                        self.len = 0;
++                        self.flushed_prefix = 0;
++                        has_plain = false;
++                    }
++                }
++            } else {
++                // Mismatch: flush withheld bytes and re-process `b` from idle.
++                if (self.len > self.flushed_prefix) {
++                    passthrough.write(self.buf[self.flushed_prefix..self.len]);
++                }
++                self.len = 0;
++                self.flushed_prefix = 0;
++                if (b == '*') {
++                    self.buf[0] = '*';
++                    self.len = 1;
++                    self.flushed_prefix = 0;
++                    has_plain = false;
++                } else {
++                    plain_start = i;
++                    has_plain = true;
++                }
++            }
++        }
++
++        // End of slice without completing a ZMODEM start header.
++        if (has_plain and slice.len > plain_start) {
++            passthrough.write(slice[plain_start..]);
++        } else if (self.len > 0 and self.len < 3) {
++            // Never withhold bare `*` or `**` across reads: flush immediately and
++            // remember how many trailing stars were just emitted.
++            if (self.len > self.flushed_prefix) {
++                passthrough.write(self.buf[self.flushed_prefix..self.len]);
++            }
++            self.trailing_stars = @intCast(self.len);
++            self.len = 0;
++            self.flushed_prefix = 0;
++        }
++
++        return null;
++    }
++};
++
++/// Per-Termio ZMODEM tap state.
++///
++/// Lock hierarchy: `mutex` -> `io.renderer_state.mutex` (via `io.processOutput`).
++/// `renderer_state.mutex` must never acquire `zmodem.mutex`. The registered
++/// callback must only copy bytes and dispatch asynchronously.
++pub const State = struct {
++    mutex: std.Thread.Mutex = .{},
++    enabled: std.atomic.Value(bool) = .init(true),
++    active: std.atomic.Value(bool) = .init(false),
++    cb: ?Callback = null,
++    userdata: ?*anyopaque = null,
++    detector: Detector = .{},
++
++    pub fn isActive(self: *const State) bool {
++        return self.active.load(.acquire);
++    }
++
++    pub fn setEnabled(self: *State, enabled: bool) void {
++        self.mutex.lock();
++        defer self.mutex.unlock();
++        self.enabled.store(enabled, .release);
++        if (!enabled and !self.active.load(.monotonic)) {
++            self.detector.reset();
++        }
++    }
++
++    pub fn setCallback(self: *State, cb: ?Callback, userdata: ?*anyopaque) ?*anyopaque {
++        self.mutex.lock();
++        defer self.mutex.unlock();
++        const prev = self.userdata;
++        self.cb = cb;
++        self.userdata = userdata;
++        if (cb == null) {
++            self.active.store(false, .release);
++            self.detector.reset();
++        }
++        return prev;
++    }
++
++    pub fn clearCallback(self: *State) ?*anyopaque {
++        return self.setCallback(null, null);
++    }
++
++    pub fn handleRead(self: *State, io: anytype, bytes: []const u8) void {
++        if (bytes.len == 0) return;
++
++        // Lock-free fast path when disabled and inactive.
++        if (!self.enabled.load(.acquire) and !self.active.load(.acquire)) {
++            io.processOutput(bytes);
++            return;
++        }
++
++        self.mutex.lock();
++        defer self.mutex.unlock();
++
++        const cb = self.cb orelse {
++            io.processOutput(bytes);
++            return;
++        };
++
++        if (self.active.load(.monotonic)) {
++            cb(self.userdata, .data, bytes.ptr, bytes.len);
++            return;
++        }
++
++        if (!self.enabled.load(.monotonic)) {
++            io.processOutput(bytes);
++            return;
++        }
++
++        const Sink = struct {
++            target: @TypeOf(io),
++            pub fn write(sink: @This(), chunk: []const u8) void {
++                if (chunk.len > 0) sink.target.processOutput(chunk);
++            }
++        };
++
++        if (self.detector.feed(bytes, Sink{ .target = io })) |match| {
++            self.active.store(true, .release);
++            // Emit the full 20-byte start header first, then any trailing bytes
++            // in the same PTY read buffer.
++            cb(self.userdata, .start, &match.header, match.header.len);
++            if (match.rest.len > 0) {
++                cb(self.userdata, .data, match.rest.ptr, match.rest.len);
++            }
++        }
++    }
++
++    pub fn handleEof(self: *State) void {
++        self.mutex.lock();
++        defer self.mutex.unlock();
++
++        if (!self.active.load(.monotonic)) return;
++        self.active.store(false, .release);
++        self.detector.reset();
++        if (self.cb) |cb| {
++            const empty: [0]u8 = .{};
++            cb(self.userdata, .eof, &empty, 0);
++        }
++    }
++
++    /// Exit ZMODEM active mode and replay any unconsumed trailing bytes (such
++    /// as the remote shell prompt that arrived in the same read after `OO`)
++    /// strictly before subsequent reads resume VT processing.
++    pub fn end(self: *State, io: anytype, trailing: []const u8) void {
++        self.mutex.lock();
++        defer self.mutex.unlock();
++
++        if (trailing.len > 0) {
++            io.processOutput(trailing);
++        }
++        self.active.store(false, .release);
++        self.detector.reset();
++    }
++};
++
++// ---------------------------------------------------------------------------
++// Unit tests
++// ---------------------------------------------------------------------------
++
++const TestBuffer = struct {
++    list: std.ArrayList(u8) = .empty,
++    alloc: std.mem.Allocator,
++
++    pub fn write(self: *TestBuffer, chunk: []const u8) void {
++        self.list.appendSlice(self.alloc, chunk) catch unreachable;
++    }
++
++    pub fn deinit(self: *TestBuffer) void {
++        self.list.deinit(self.alloc);
++    }
++};
++
++test "crc16XModem matches real lrzsz ZHEX frames" {
++    try testing.expectEqual(@as(u16, 0x0000), crc16XModem(&.{ 0x00, 0x00, 0x00, 0x00, 0x00 }));
++    try testing.expectEqual(@as(u16, 0xfed4), crc16XModem(&.{ 0x01, 0x00, 0x00, 0x00, 0x27 }));
++}
++
++test "Detector detects ZRQINIT and ZRINIT with prefix and trailing bytes" {
++    var det: Detector = .{};
++    var out: TestBuffer = .{ .alloc = testing.allocator };
++    defer out.deinit();
++
++    const zrqinit = "rz\r**\x18B00000000000000\r\x8a\x11";
++    const m1 = det.feed(zrqinit, &out).?;
++    try testing.expectEqualStrings("rz\r", out.list.items);
++    try testing.expectEqualStrings("**\x18B00000000000000\r\x8a", &m1.header);
++    try testing.expectEqualStrings("\x11", m1.rest);
++
++    out.list.clearRetainingCapacity();
++    const zrinit = "rz (lrz) waiting to receive.**\x18B0100000027fed4\r\x8a\x11";
++    const m2 = det.feed(zrinit, &out).?;
++    try testing.expectEqualStrings("rz (lrz) waiting to receive.", out.list.items);
++    try testing.expectEqualStrings("**\x18B0100000027fed4\r\x8a", &m2.header);
++    try testing.expectEqualStrings("\x11", m2.rest);
++}
++
++test "Detector matches frames split across read boundaries" {
++    // Split between `*` and `*\x18B...`
++    {
++        var det: Detector = .{};
++        var out: TestBuffer = .{ .alloc = testing.allocator };
++        defer out.deinit();
++
++        try testing.expect(det.feed("prefix*", &out) == null);
++        // Trailing `*` is flushed immediately so prompts never stall.
++        try testing.expectEqualStrings("prefix*", out.list.items);
++
++        const m = det.feed("*\x18B0100000027fed4\r\x8aTAIL", &out).?;
++        try testing.expectEqualStrings("prefix*", out.list.items);
++        try testing.expectEqualStrings("**\x18B0100000027fed4\r\x8a", &m.header);
++        try testing.expectEqualStrings("TAIL", m.rest);
++    }
++
++    // Split between `**` and `\x18B...`
++    {
++        var det: Detector = .{};
++        var out: TestBuffer = .{ .alloc = testing.allocator };
++        defer out.deinit();
++
++        try testing.expect(det.feed("hi**", &out) == null);
++        try testing.expectEqualStrings("hi**", out.list.items);
++
++        const m = det.feed("\x18B00000000000000\r\n", &out).?;
++        try testing.expectEqualStrings("hi**", out.list.items);
++        try testing.expectEqualStrings("**\x18B00000000000000\r\n", &m.header);
++        try testing.expectEqualStrings("", m.rest);
++    }
++
++    // Split mid-hex payload
++    {
++        var det: Detector = .{};
++        var out: TestBuffer = .{ .alloc = testing.allocator };
++        defer out.deinit();
++
++        try testing.expect(det.feed("ok**\x18B010000", &out) == null);
++        try testing.expectEqualStrings("ok", out.list.items);
++        const m = det.feed("0027fed4\r\x8a", &out).?;
++        try testing.expectEqualStrings("ok", out.list.items);
++        try testing.expectEqualStrings("**\x18B0100000027fed4\r\x8a", &m.header);
++    }
++}
++
++test "Detector handles triple asterisk before frame" {
++    var det: Detector = .{};
++    var out: TestBuffer = .{ .alloc = testing.allocator };
++    defer out.deinit();
++
++    const m = det.feed("***\x18B00000000000000\r\x8a", &out).?;
++    try testing.expectEqualStrings("*", out.list.items);
++    try testing.expectEqualStrings("**\x18B00000000000000\r\x8a", &m.header);
++}
++
++test "Detector passes through Markdown and invalid CRC without losing or duplicating bytes" {
++    var det: Detector = .{};
++    var out: TestBuffer = .{ .alloc = testing.allocator };
++    defer out.deinit();
++
++    // Markdown bold split at the stars
++    try testing.expect(det.feed("**", &out) == null);
++    try testing.expectEqualStrings("**", out.list.items);
++    try testing.expect(det.feed("bold**", &out) == null);
++    try testing.expectEqualStrings("**bold**", out.list.items);
++
++    // Invalid CRC ZHEX frame must pass through intact
++    out.list.clearRetainingCapacity();
++    const bad = "a**\x18B0100000027ffff\r\x8ab";
++    try testing.expect(det.feed(bad, &out) == null);
++    try testing.expectEqualStrings(bad, out.list.items);
++
++    // Non-start ZHEX frame (e.g. ZFIN = 08) must pass through intact
++    out.list.clearRetainingCapacity();
++    const zfin = "**\x18B0800000000022d\r\x8a";
++    try testing.expect(det.feed(zfin, &out) == null);
++    try testing.expectEqualStrings(zfin, out.list.items);
++
++    // Split `**` followed by `\x18X` mismatch must not duplicate `**`
++    out.list.clearRetainingCapacity();
++    try testing.expect(det.feed("p**", &out) == null);
++    try testing.expect(det.feed("\x18X!", &out) == null);
++    try testing.expectEqualStrings("p**\x18X!", out.list.items);
++}
++
++test "State handleRead, end trailing replay, and handleEof" {
++    const FakeIO = struct {
++        out: std.ArrayList(u8) = .empty,
++        alloc: std.mem.Allocator,
++
++        pub fn processOutput(self: *@This(), data: []const u8) void {
++            self.out.appendSlice(self.alloc, data) catch unreachable;
++        }
++    };
++
++    const Capture = struct {
++        events: std.ArrayList(Event) = .empty,
++        data: std.ArrayList(u8) = .empty,
++        alloc: std.mem.Allocator,
++
++        fn cb(ud: ?*anyopaque, ev: Event, ptr: [*]const u8, len: usize) callconv(.c) void {
++            const self: *@This() = @ptrCast(@alignCast(ud.?));
++            self.events.append(self.alloc, ev) catch unreachable;
++            self.data.appendSlice(self.alloc, ptr[0..len]) catch unreachable;
++        }
++    };
++
++    var io: FakeIO = .{ .alloc = testing.allocator };
++    defer io.out.deinit(testing.allocator);
++
++    var cap: Capture = .{ .alloc = testing.allocator };
++    defer cap.events.deinit(testing.allocator);
++    defer cap.data.deinit(testing.allocator);
++
++    var state: State = .{};
++    _ = state.setCallback(Capture.cb, &cap);
++
++    state.handleRead(&io, "prompt$ **\x18B00000000000000\r\x8a\x11");
++    try testing.expect(state.isActive());
++    try testing.expectEqualStrings("prompt$ ", io.out.items);
++    try testing.expectEqual(@as(usize, 2), cap.events.items.len);
++    try testing.expectEqual(Event.start, cap.events.items[0]);
++    try testing.expectEqual(Event.data, cap.events.items[1]);
++    try testing.expectEqualStrings("**\x18B00000000000000\r\x8a\x11", cap.data.items);
++
++    state.handleRead(&io, "binary-payload");
++    try testing.expectEqualStrings("prompt$ ", io.out.items);
++
++    // End replays trailing shell prompt before next normal read.
++    state.end(&io, "\r\nnext$ ");
++    try testing.expect(!state.isActive());
++    state.handleRead(&io, "ls\r\n");
++    try testing.expectEqualStrings("prompt$ \r\nnext$ ls\r\n", io.out.items);
++
++    // Trigger again and verify EOF fires callback.
++    state.handleRead(&io, "**\x18B0100000027fed4\r\x8a");
++    try testing.expect(state.isActive());
++    state.handleEof();
++    try testing.expect(!state.isActive());
++    try testing.expectEqual(Event.eof, cap.events.items[cap.events.items.len - 1]);
++}

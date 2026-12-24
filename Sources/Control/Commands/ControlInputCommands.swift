@@ -65,6 +65,13 @@ extension ControlCommandRunner {
                     + "terminal to type into",
                 hint: "Only panes with kind=terminal can receive send-text (quickterm list panes)")
         }
+        guard !surface.isZModemLocked else {
+            throw ControlErrorBody(
+                .busy,
+                "A ZMODEM file transfer is in progress in \(handleName(hit.pane))",
+                hint: "Wait for the transfer to finish or cancel it in the pane before sending input.",
+                retryAfterMs: 1000)
+        }
         guard let model = surface.surfaceModel else {
             throw ControlErrorBody(.busy, "The terminal is not ready yet (the engine surface "
                                        + "has not been created)",

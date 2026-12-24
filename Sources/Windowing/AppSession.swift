@@ -515,6 +515,7 @@ final class AppSession {
         // the main thread, so no queued block can slip in between.
         controlServer.apply(control)
         applyGhosttyConfigWatch(settings.watchGhosttyConfig)
+        ZModemPaneController.setEnabled(settings.zmodem, panes: screens.allPanes)
         themeManager.updateFromConfig(
             passthrough: settings.ghosttyPassthrough,
             followEngine: settings.themeName == "ghostty",

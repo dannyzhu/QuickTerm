@@ -233,6 +233,17 @@ extension Ghostty {
                     }
                 }
 
+                // QuickTerm: pane-scoped ZMODEM (sz/rz) transfer overlay and interaction lock.
+                if let zmodemState = surfaceView.zmodemState {
+                    ZModemOverlayView(
+                        state: zmodemState,
+                        onCancel: { surfaceView.cancelZModemTransfer() },
+                        onDismiss: { surfaceView.dismissZModemOverlay() },
+                        onRevealInFinder: { surfaceView.revealZModemDownloadInFinder() },
+                        onHoverCard: { surfaceView.setZModemCardHovered($0) }
+                    )
+                }
+
                 // QuickTerm trim: SurfaceGrabHandle (Ghostty's window drag handle, which depends
                 // on BaseTerminalController) has been removed; M1 uses SplitTree dragging instead.
             }

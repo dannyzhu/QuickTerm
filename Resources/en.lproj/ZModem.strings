@@ -1,0 +1,40 @@
+/* ZMODEM (sz / rz) transfer overlay, file panels, and error messages. */
+
+"zmodem.panel.download.prompt" = "Download Here";
+"zmodem.panel.download.message" = "Choose a folder to save files received via ZMODEM (sz)";
+"zmodem.panel.upload.prompt" = "Upload";
+"zmodem.panel.upload.message" = "Choose one or more files to upload via ZMODEM (rz)";
+
+"zmodem.status.selecting-upload" = "Choose Files to Upload";
+"zmodem.status.selecting-download" = "Choose Download Folder";
+"zmodem.status.connecting-upload" = "Preparing Upload…";
+"zmodem.status.connecting-download" = "Preparing Download…";
+"zmodem.status.uploading" = "Uploading File";
+"zmodem.status.downloading" = "Downloading File";
+"zmodem.status.uploading-multi" = "Uploading File (%1$@ / %2$@)";
+"zmodem.status.downloading-multi" = "Downloading File (%1$@ / %2$@)";
+"zmodem.status.upload-completed" = "Upload Complete";
+"zmodem.status.download-completed" = "Download Complete";
+"zmodem.status.upload-failed" = "Upload Failed";
+"zmodem.status.download-failed" = "Download Failed";
+
+"zmodem.action.cancel" = "Cancel";
+"zmodem.action.reveal" = "Show in Finder";
+"zmodem.action.close" = "Close";
+
+"zmodem.field.path" = "Path: %1$@";
+"zmodem.field.size-of-total" = "%1$@ of %2$@";
+"zmodem.field.size-only" = "%1$@ transferred";
+
+"zmodem.hint.selecting-upload" = "Waiting for file selection…";
+"zmodem.hint.selecting-download" = "Waiting for folder selection…";
+"zmodem.hint.connecting" = "Negotiating ZMODEM transfer…";
+
+"zmodem.error.connection-closed" = "The terminal connection closed before the transfer finished.";
+"zmodem.error.cannot-read-file" = "Could not read \"%1$@\".";
+"zmodem.error.no-regular-files" = "No readable regular files were selected for upload.";
+"zmodem.error.remote-cancelled" = "Transfer was cancelled by the remote side.";
+"zmodem.error.cannot-write-file" = "Could not create \"%1$@\" in the selected folder.";
+"zmodem.error.disk-write-failed" = "Failed to write \"%1$@\" to disk.";
+"zmodem.error.remote-skipped" = "Remote skipped \"%1$@\" (the file may already exist; run `rz -y` to overwrite).";
+"zmodem.error.timeout" = "Transfer timed out waiting for the remote host.";

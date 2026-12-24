@@ -274,6 +274,8 @@ enum ConfigStore {
         /// looked up in PATH and in the usual install directories; an absolute path also works.
         var fileManagerCommand: String = FileManagerLaunch.defaultProgram
         var watchGhosttyConfig: Bool = true
+        /// `[terminal] zmodem`: intercept `sz` / `rz` (ZMODEM) handshakes in terminal panes.
+        var zmodem: Bool = true
         /// Browser panes: home page, search template, user agent ("safari" to masquerade,
         /// "webkit" not to, or a custom string) and the Web Inspector.
         var browserHome: String = "https://www.google.com"
@@ -415,6 +417,7 @@ enum ConfigBindings {
         "workspace.visible-columns": { v, s in s.visibleColumns = v.intValue },
         "terminal.file-manager-command": { v, s in v.stringValue.map { s.fileManagerCommand = $0 } },
         "terminal.watch-ghostty-config": { v, s in v.boolValue.map { s.watchGhosttyConfig = $0 } },
+        "terminal.zmodem": { v, s in v.boolValue.map { s.zmodem = $0 } },
         "browser.home": { v, s in v.stringValue.map { s.browserHome = $0 } },
         "browser.search": { v, s in v.stringValue.map { s.browserSearch = $0 } },
         "browser.user-agent": { v, s in v.stringValue.map { s.browserUserAgent = $0 } },
