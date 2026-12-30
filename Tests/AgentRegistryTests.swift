@@ -1879,5 +1879,144 @@ final class AgentRegistryTests: XCTestCase {
         XCTAssertEqual(recorder.added.count, 1,
                        "a second distinct tool approval must supersede and re-present the banner")
     }
+
+    /// Replays the 2026-12-30 `diagnostics.log` trace: `demo` posts a `PermissionRequest` alarm,
+    /// a nested `codex` invocation inside the same pane fires a `UserPromptSubmit = "session"`
+    /// hook and exits, and `demo` finishes the turn with `Stop`. The `.session` hook must not
+    /// clobber `demo`'s `blocked` status, so `demo`'s `Stop` still resolves the alarm.
+    func testNestedSessionHookAgentDoesNotOrphanParentApprovalAlarm() throws {
+        let codexRule = """
+        id = "codex"
+        name = "Codex"
+        process = ["codex"]
+
+        [fields]
+        session = "$.session_id"
+
+        [hooks]
+        SessionStart     = "session"
+        UserPromptSubmit = "session"
+        """
+        registry.reloadRulesForTesting([try AgentRules.parse(Self.text),
+                                        try AgentRules.parse(codexRule)])
+        registry.settings.enabled = ["demo", "codex"]
+
+        let pane = try addPane()
+        let demoOrigin = NoticeOrigin(lineageRoot: 1020, sessionID: "s1")
+        let codexOrigin = NoticeOrigin(lineageRoot: 1020, sessionID: "c1")
+
+        registry.apply(hook("PermissionRequest", tool: "AskUserQuestion", session: "s1"),
+                       pane: pane.id, origin: demoOrigin)
+        XCTAssertEqual(center.counts.total, 1)
+        XCTAssertEqual(registry.status(pane: pane.id)?.state, .blocked)
+
+        now += 1
+        let nested = registry.apply(
+            .hook(agent: "codex",
+                  payload: AgentEventPayload(hookEventName: "UserPromptSubmit", sessionID: "c1")),
+            pane: pane.id, origin: codexOrigin)
+        XCTAssertFalse(nested.changed)
+        XCTAssertEqual(registry.status(pane: pane.id)?.agent, "demo")
+        XCTAssertEqual(registry.status(pane: pane.id)?.state, .blocked)
+
+        now += 1
+        let finished = registry.apply(hook("Stop", session: "s1"),
+                                      pane: pane.id, origin: demoOrigin)
+        XCTAssertEqual(finished.resolved, 1)
+        XCTAssertTrue(finished.refused.isEmpty)
+        XCTAssertEqual(center.counts.total, 0)
+        XCTAssertTrue(center.live(pane: pane.id).filter { $0.urgency == .needsUser }.isEmpty)
+    }
+
+    /// Two hook-based agents interleaving `PermissionRequest` in one pane: when the second agent
+    /// resolves its own alarm and moves `statuses[pane]` to `done` (`needsUser == false`), the
+    /// first agent's still-live alarm remains protected against forgery and is still resolved by
+    /// the first agent's genuine `Stop` or by the pane's process exiting.
+    func testInterleavedSecondAgentDoesNotOrphanFirstAgentsLiveAlarm() throws {
+        let secondRule = """
+        id = "second"
+        name = "Second"
+        process = ["second"]
+
+        [fields]
+        session = "$.session_id"
+        tool    = "$.tool_name"
+
+        [hooks]
+        PermissionRequest = "blocked:approval"
+        Stop              = "done"
+        SessionEnd        = "released"
+        """
+        registry.reloadRulesForTesting([try AgentRules.parse(Self.text),
+                                        try AgentRules.parse(secondRule)])
+        registry.settings.enabled = ["demo", "second"]
+
+        let originA = NoticeOrigin(lineageRoot: 1020, sessionID: "s1")
+        let originB = NoticeOrigin(lineageRoot: 1020, sessionID: "s2")
+        let forgedA = NoticeOrigin(lineageRoot: 9999, sessionID: "s1")
+
+        // Pane 1: first agent resolves via its own `Stop` after second agent finishes.
+        let pane1 = try addPane()
+        registry.apply(.processes(["demo": [101]]), pane: pane1.id)
+        registry.apply(hook("PermissionRequest", tool: "Bash", session: "s1"),
+                       pane: pane1.id, origin: originA)
+        XCTAssertEqual(center.counts.total, 1)
+
+        now += 1
+        registry.apply(
+            .hook(agent: "second",
+                  payload: AgentEventPayload(hookEventName: "PermissionRequest", sessionID: "s2",
+                                             toolName: "Edit")),
+            pane: pane1.id, origin: originB)
+        XCTAssertEqual(center.live(pane: pane1.id).filter { $0.urgency == .needsUser }.count, 2)
+
+        now += 1
+        let secondDone = registry.apply(
+            .hook(agent: "second",
+                  payload: AgentEventPayload(hookEventName: "Stop", sessionID: "s2")),
+            pane: pane1.id, origin: originB)
+        XCTAssertEqual(secondDone.resolved, 1)
+        XCTAssertEqual(registry.status(pane: pane1.id)?.agent, "second")
+        XCTAssertEqual(registry.status(pane: pane1.id)?.state, .done)
+        XCTAssertEqual(center.live(pane: pane1.id).filter { $0.urgency == .needsUser }.count, 1)
+
+        // A forged cross-lineage Stop for `demo` must still be refused while `demo`'s alarm is live.
+        now += 1
+        let forged = registry.apply(hook("Stop", session: "s1"), pane: pane1.id, origin: forgedA)
+        XCTAssertEqual(forged.resolved, 0)
+        XCTAssertEqual(forged.refused.count, 1)
+        XCTAssertEqual(center.live(pane: pane1.id).filter { $0.urgency == .needsUser }.count, 1)
+
+        // `demo`'s genuine Stop resolves its still-live alarm even though `before.needsUser` was false.
+        now += 1
+        let genuine = registry.apply(hook("Stop", session: "s1"), pane: pane1.id, origin: originA)
+        XCTAssertEqual(genuine.resolved, 1)
+        XCTAssertTrue(genuine.refused.isEmpty)
+        XCTAssertEqual(center.live(pane: pane1.id).filter { $0.urgency == .needsUser }.count, 0)
+
+        // Pane 2: if the pane's process exits while `demo`'s alarm is still live under another
+        // agent's non-needsUser status, `.childExited` resolves it as `.agentGone`.
+        let pane2 = try addPane()
+        registry.apply(hook("PermissionRequest", tool: "Bash", session: "s1"),
+                       pane: pane2.id, origin: originA)
+        now += 1
+        registry.apply(
+            .hook(agent: "second",
+                  payload: AgentEventPayload(hookEventName: "PermissionRequest", sessionID: "s2",
+                                             toolName: "Edit")),
+            pane: pane2.id, origin: originB)
+        now += 1
+        registry.apply(
+            .hook(agent: "second",
+                  payload: AgentEventPayload(hookEventName: "Stop", sessionID: "s2")),
+            pane: pane2.id, origin: originB)
+        XCTAssertEqual(center.live(pane: pane2.id).filter { $0.urgency == .needsUser }.count, 1)
+
+        now += 1
+        let exited = registry.apply(.childExited, pane: pane2.id)
+        XCTAssertEqual(exited.resolved, 1)
+        XCTAssertEqual(center.live(pane: pane2.id).filter { $0.urgency == .needsUser }.count, 0)
+        XCTAssertEqual(center.history.last?.resolution, .agentGone)
+    }
 }
 

@@ -568,4 +568,77 @@ final class AgentStateReducerTests: XCTestCase {
         XCTAssertEqual(approval.status?.detail, .approval)
         XCTAssertEqual(approval.status?.sessionID, sessionID)
     }
+
+    func testForeignAgentSessionUnmappedAndReleasedHooksPreserveCurrentOwner() throws {
+        let codexRules = try AgentRules.parse("""
+        id = "codex"
+        name = "Codex"
+        process = ["codex"]
+
+        [fields]
+        session = "$.session_id"
+
+        [hooks]
+        SessionStart     = "session"
+        UserPromptSubmit = "session"
+        """)
+        let otherRules = try AgentRules.parse("""
+        id = "other"
+        name = "Other"
+        process = ["other"]
+
+        [fields]
+        session = "$.session_id"
+
+        [hooks]
+        SessionEnd = "released"
+        """)
+
+        let blocked = try XCTUnwrap(reduce(
+            hook("PermissionRequest", tool: "AskUserQuestion", session: "s1")
+        ).status)
+        XCTAssertEqual(blocked.agent, "demo")
+        XCTAssertEqual(blocked.state, .blocked)
+        XCTAssertEqual(blocked.detail, .approval)
+        XCTAssertTrue(blocked.needsUser)
+
+        // A nested session-only hook from another agent (e.g. `codex` spawned inside `claude-code`)
+        // must never overwrite the current owner with an `unknown`/`.process` placeholder.
+        let afterSession = AgentStateReducer.reduce(
+            .hook(agent: "codex",
+                  payload: AgentEventPayload(hookEventName: "UserPromptSubmit", sessionID: "c1")),
+            rules: codexRules, current: blocked, now: now.addingTimeInterval(1))
+        XCTAssertEqual(afterSession.kind, .none)
+        XCTAssertEqual(afterSession.status, blocked)
+
+        // An unmapped hook from another agent preserves the current owner verbatim.
+        let afterUnmapped = AgentStateReducer.reduce(
+            .hook(agent: "codex",
+                  payload: AgentEventPayload(hookEventName: "UnmappedEvent", sessionID: "c1")),
+            rules: codexRules, current: blocked, now: now.addingTimeInterval(2))
+        XCTAssertEqual(afterUnmapped.kind, .none)
+        XCTAssertEqual(afterUnmapped.status, blocked)
+
+        // A SessionEnd from another agent records that agent's tombstone without clearing the owner.
+        let t3 = now.addingTimeInterval(3)
+        let afterReleased = AgentStateReducer.reduce(
+            .hook(agent: "other",
+                  payload: AgentEventPayload(hookEventName: "SessionEnd", sessionID: "o1")),
+            rules: otherRules, current: blocked, now: t3)
+        XCTAssertEqual(afterReleased.kind, .none)
+        XCTAssertEqual(afterReleased.status, blocked)
+        XCTAssertEqual(afterReleased.released,
+                       AgentStateReducer.ReleasedSession(agent: "other", session: "o1", at: t3))
+
+        // Even when the current owner is only a `.process` placeholder, a foreign `.session` hook
+        // must not steal ownership of the pane.
+        let scanned = try XCTUnwrap(reduce(.processes(["demo": [42]])).status)
+        XCTAssertEqual(scanned.evidence, .process)
+        let afterSessionOnProcess = AgentStateReducer.reduce(
+            .hook(agent: "codex",
+                  payload: AgentEventPayload(hookEventName: "SessionStart", sessionID: "c2")),
+            rules: codexRules, current: scanned, now: now.addingTimeInterval(4))
+        XCTAssertEqual(afterSessionOnProcess.kind, .none)
+        XCTAssertEqual(afterSessionOnProcess.status, scanned)
+    }
 }

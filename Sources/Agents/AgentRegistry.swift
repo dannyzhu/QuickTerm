@@ -480,6 +480,16 @@ final class AgentRegistry: NoticeSink {
         let current = statuses[pane]
         sweepTombstones(pane: pane, now: now)
 
+        if case .childExited = signal, current == nil, center.hasLiveAgentAlarm(pane: pane) {
+            let resolved = center.resolveAll(pane: pane, .agentGone, urgency: .needsUser,
+                                             includePrograms: false)
+            if resolved > 0 {
+                noticeIDs[pane] = nil
+                lastAlarm[pane] = nil
+            }
+            return (AgentApplyOutcome(resolved: resolved), .none, false)
+        }
+
         // Every hook is also a hint that the process tree may have changed (an agent just
         // started, or is about to stop).
         if case .hook = signal { scanTrigger() }
@@ -503,7 +513,7 @@ final class AgentRegistry: NoticeSink {
                 applyResumedSession(&reduction.status, pane: pane, released: false)
                 refreshSessionTitle(&reduction.status, pane: pane)
             }
-            if let status = reduction.status {
+            if let status = reduction.status, (current == nil || current?.agent == status.agent) {
                 statuses[pane] = status
                 if status.sessionTitle != beforePaneStatus?.sessionTitle {
                     locator.locate(pane)?.pane.setAgentStatus(status)
@@ -531,8 +541,13 @@ final class AgentRegistry: NoticeSink {
             // ever take down. Refused with nothing to resolve = this signal never happened — the
             // tombstone included: a forged `SessionEnd` that left one behind would have the
             // owner's own next hooks dropped as stragglers.
-            if current?.needsUser == true, reduction.status?.needsUser != true,
-               let forecast = resolutionForecast(signal, pane: pane, origin: origin),
+            let ruleSource = NoticeSource.agent(rules.id)
+            let currentNeedsUser = current?.needsUser == true
+            let ruleHasOrphanAlarm = !currentNeedsUser
+                && center.hasLiveAgentAlarm(pane: pane, source: ruleSource)
+            if (currentNeedsUser || ruleHasOrphanAlarm), reduction.status?.needsUser != true,
+               let forecast = resolutionForecast(signal, pane: pane, origin: origin,
+                                                 source: currentNeedsUser ? nil : ruleSource),
                forecast.resolved == 0, !forecast.refused.isEmpty {
                 return (AgentApplyOutcome(status: current, refused: forecast.refused), .none, false)
             }
@@ -610,15 +625,16 @@ final class AgentRegistry: NoticeSink {
     /// knowledge rather than somebody's claim, and their resolution is `agent-gone` and
     /// unconditional.
     private func resolutionForecast(_ signal: PaneSignal, pane: UUID,
-                                    origin: NoticeOrigin?) -> NoticeCenter.StateChangeOutcome? {
+                                    origin: NoticeOrigin?,
+                                    source: NoticeSource? = nil) -> NoticeCenter.StateChangeOutcome? {
         switch signal {
         case .hook, .report:
-            return center.stateChangeForecast(pane: pane, origin: origin)
+            return center.stateChangeForecast(pane: pane, origin: origin, source: source)
         case .notification, .programStatus:
             // The same nil `handleNeedsUser` passes: a notification-evidenced alarm stored no
             // origin and resolves, a hook-evidenced one refuses — an OSC "task complete" may not
             // silence a hook's approval prompt, nor quietly mark its pane done.
-            return center.stateChangeForecast(pane: pane, origin: nil)
+            return center.stateChangeForecast(pane: pane, origin: nil, source: source)
         case .processes, .childExited:
             return nil
         }
@@ -727,7 +743,9 @@ final class AgentRegistry: NoticeSink {
     private func handleNeedsUser(signal: PaneSignal, rules: AgentRules, before: AgentStatus?,
                                  after: AgentStatus?, pane: UUID, origin: NoticeOrigin?,
                                  outcome: inout AgentApplyOutcome) {
+        let ruleSource = NoticeSource.agent(rules.id)
         let wasNeedsUser = before?.needsUser ?? false
+        let hadLiveRuleAlarm = wasNeedsUser || center.hasLiveAgentAlarm(pane: pane, source: ruleSource)
         let isNeedsUser = after?.needsUser ?? false
 
         DiagnosticLog.shared.note(
@@ -790,26 +808,34 @@ final class AgentRegistry: NoticeSink {
             return
         }
 
-        if wasNeedsUser, !isNeedsUser {
+        let hasChildExitAlarm = (signal == .childExited) && center.hasLiveAgentAlarm(pane: pane)
+        if (hadLiveRuleAlarm || hasChildExitAlarm), !isNeedsUser {
+            let scopeSource: NoticeSource? = wasNeedsUser ? nil : ruleSource
             switch signal {
             case .hook, .report:
                 // Only the lineage that posted the alarm may take it down. A refusal is reported,
                 // never swallowed: it is the one case the whole rule exists to catch.
-                let result = center.agentStateLeftNeedsUser(pane: pane, origin: origin)
+                let result = center.agentStateLeftNeedsUser(pane: pane, origin: origin,
+                                                            source: scopeSource)
                 outcome.resolved = result.resolved
                 outcome.refused = result.refused
             case .notification, .programStatus:
                 // A notification-evidenced alarm stored no origin and resolves; a hook-evidenced
                 // one refuses, which is correct — an OSC "task complete" may not silence a hook's
                 // approval prompt.
-                let result = center.agentStateLeftNeedsUser(pane: pane, origin: nil)
+                let result = center.agentStateLeftNeedsUser(pane: pane, origin: nil,
+                                                            source: scopeSource)
                 outcome.resolved = result.resolved
                 outcome.refused = result.refused
-            case .processes, .childExited:
-                // The program is gone. Not origin-gated: this is in-process knowledge, and
-                // `agent-gone` says on the wire why the prompt went away.
+            case .processes:
+                // The tracked agent's process is gone. Not origin-gated: this is in-process
+                // knowledge, and `agent-gone` says on the wire why the prompt went away.
                 // Not a program-status alarm: that program is not the agent, and its own record
                 // (or its own exit) takes the alarm down.
+                outcome.resolved = center.resolveAll(pane: pane, .agentGone, urgency: .needsUser,
+                                                     source: scopeSource, includePrograms: false)
+            case .childExited:
+                // The pane's root process exited: every agent in the pane is gone.
                 outcome.resolved = center.resolveAll(pane: pane, .agentGone, urgency: .needsUser,
                                                      includePrograms: false)
             }
@@ -821,7 +847,7 @@ final class AgentRegistry: NoticeSink {
 
         // A finished turn, when the user is not looking: information, never an alarm. `info`
         // notices never count toward the Dock badge and resolve the moment the pane is focused.
-        if let status = after, status.state == .done, !wasNeedsUser || outcome.resolved > 0,
+        if let status = after, status.state == .done, !hadLiveRuleAlarm || outcome.resolved > 0,
            center.settings.done {
             let body = agentNoticeDescription(status: status, rules: rules, pane: pane,
                                               message: status.message)
@@ -1288,6 +1314,7 @@ final class AgentRegistry: NoticeSink {
     /// once per agent per launch, and only for an agent that has an installer at all.
     private func maybeOfferHookInstall(_ rules: AgentRules, pane: UUID, reduction: AgentReduction) {
         guard let status = reduction.status,
+              status.agent == rules.id,
               status.evidence == .process || status.evidence == .programStatus,
               status.lastHookAt == nil, status.sessionID == nil,
               rules.install != nil,

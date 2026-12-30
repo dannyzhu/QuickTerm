@@ -325,19 +325,34 @@ final class NoticeCenter: ObservableObject {
         }
     }
 
+    /// Whether `pane` currently holds a live non-program `needsUser` notice (optionally narrowed
+    /// to one `source`). Checks `counts.needsUser[pane]` first as an O(1) fast path so tool-tier
+    /// hook bursts do zero work when no alarm is live on the pane.
+    func hasLiveAgentAlarm(pane: UUID, source: NoticeSource? = nil) -> Bool {
+        guard counts.needsUser[pane] != nil else { return false }
+        return live.contains { notice in
+            guard notice.pane == pane, notice.urgency == .needsUser,
+                  !Self.isProgram(notice.source) else { return false }
+            if let source, notice.source != source { return false }
+            return true
+        }
+    }
+
     /// What `agentStateLeftNeedsUser` **would** answer, changing nothing.
     ///
     /// `AgentRegistry` asks this *before* it stores a status, because a refusal has to be total:
     /// a report that may not take this pane's alarm down may not take the pane's agent status
     /// with it either (the reason is spelled out at that call site). The two filters are the same
     /// two the real thing uses, so the forecast cannot drift from it.
-    func stateChangeForecast(pane: UUID, origin: NoticeOrigin?) -> StateChangeOutcome {
+    func stateChangeForecast(pane: UUID, origin: NoticeOrigin?,
+                             source: NoticeSource? = nil) -> StateChangeOutcome {
         var out = StateChangeOutcome()
         // A program's alarm is its own record's to resolve, never an agent's: not counted as
         // resolvable (a refused forged hook must not pass the origin gate on cargo's account), and
         // not as refused either.
         for notice in live where notice.pane == pane && notice.urgency == .needsUser
-            && !Self.isProgram(notice.source) {
+            && !Self.isProgram(notice.source)
+            && (source == nil || notice.source == source) {
             if let stored = notice.origin, !stored.permits(origin) {
                 out.refused.append(notice.id)
             } else {
@@ -350,10 +365,11 @@ final class NoticeCenter: ObservableObject {
     /// Rule 1 — the pane's agent state left `blocked`/`error`, and the poster's own lineage said
     /// so. Phase 2's `agent-event` is the only caller.
     @discardableResult
-    func agentStateLeftNeedsUser(pane: UUID, origin: NoticeOrigin?) -> StateChangeOutcome {
-        let refused = stateChangeForecast(pane: pane, origin: origin).refused
+    func agentStateLeftNeedsUser(pane: UUID, origin: NoticeOrigin?,
+                                 source: NoticeSource? = nil) -> StateChangeOutcome {
+        let refused = stateChangeForecast(pane: pane, origin: origin, source: source).refused
         let resolved = resolveAll(pane: pane, .stateChanged, urgency: .needsUser, origin: origin,
-                                  includePrograms: false)
+                                  source: source, includePrograms: false)
         return StateChangeOutcome(resolved: resolved, refused: refused)
     }
 
@@ -387,7 +403,7 @@ final class NoticeCenter: ObservableObject {
     }
 
     /// A generic program's notice (OSC 7501, `program:<app>` / `program`).
-    private static func isProgram(_ source: NoticeSource) -> Bool {
+    static func isProgram(_ source: NoticeSource) -> Bool {
         if case .program = source { return true }
         return false
     }

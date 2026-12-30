@@ -107,7 +107,7 @@ enum AgentStateReducer {
         let mine = current?.agent == rules.id ? current : nil
         switch signal {
         case .hook(_, let payload):
-            return reduceHook(payload, rules: rules, current: mine, now: now)
+            return reduceHook(payload, rules: rules, current: current, mine: mine, now: now)
         case .report(_, _, let state, let message):
             return reduceReport(state: state, message: message, rules: rules, current: mine, now: now)
         case .notification(let title, let body):
@@ -136,7 +136,8 @@ enum AgentStateReducer {
     }
 
     private static func reduceHook(_ payload: AgentEventPayload, rules: AgentRules,
-                                   current: AgentStatus?, now: Date) -> AgentReduction {
+                                   current: AgentStatus?, mine: AgentStatus?,
+                                   now: Date) -> AgentReduction {
         guard let tag = rules.tag(for: payload) else {
             // An event this rule file does not map is still **news that the agent is alive**, and
             // the recency window is measured from "a hook was heard", not from "a hook changed
@@ -144,7 +145,7 @@ enum AgentStateReducer {
             // When native OSC 7501 owns the pane (`evidence == .programStatus`), `reduceNotification`
             // already yields to `.programStatus`, whereas setting `lastHookAt` would mute future
             // OSC 7501 transitions on a legacy unmapped hook.
-            guard var status = current else { return AgentReduction(status: nil, kind: .none) }
+            guard var status = mine else { return AgentReduction(status: current, kind: .none) }
             if status.evidence != .programStatus {
                 status.lastHookAt = now
             }
@@ -161,7 +162,7 @@ enum AgentStateReducer {
             // Record the session id without setting `lastHookAt` or overwriting the live state,
             // so native OSC 7501 program-status reports remain authoritative.
             let session = rules.fields.first(rules.fields.session, in: payload)
-            if var status = current {
+            if var status = mine {
                 if let session {
                     if status.sessionID != nil && status.sessionID != session {
                         status.sessionTitle = nil
@@ -173,6 +174,10 @@ enum AgentStateReducer {
                 }
                 return AgentReduction(status: status, kind: .none)
             }
+            // Another agent already owns this pane (e.g. a nested `codex` invocation inside a
+            // `claude-code` Bash tool): a session-only hook only creates a `.process`/`unknown`
+            // placeholder and must never clobber the current owner.
+            if let current { return AgentReduction(status: current, kind: .none) }
             guard let session else { return AgentReduction(status: nil, kind: .none) }
             let hasProcessRule = (!rules.process.isEmpty || !rules.processPath.isEmpty)
                 && rules.install?.shape != .pi
@@ -183,32 +188,38 @@ enum AgentStateReducer {
                 kind: .none)
         case .released:
             let ended = rules.fields.first(rules.fields.session, in: payload)
-            // Another session's end is not this status's end: `/clear` fires SessionEnd(old) and
-            // SessionStart(new) back to back, and the async hooks arrive in either order. The old
-            // session gets its tombstone; the new one keeps its status.
-            if let current, let mine = current.sessionID, let ended, mine != ended {
+            // Another agent's SessionEnd in a shared pane records that agent's tombstone without
+            // disturbing the agent that currently owns the pane.
+            guard let mine else {
                 return AgentReduction(status: current, kind: .none,
                                       released: ReleasedSession(agent: rules.id, session: ended, at: now))
             }
-            let session = ended ?? current?.sessionID
-            return AgentReduction(status: nil, kind: current == nil ? .none : .released,
+            // Another session's end is not this status's end: `/clear` fires SessionEnd(old) and
+            // SessionStart(new) back to back, and the async hooks arrive in either order. The old
+            // session gets its tombstone; the new one keeps its status.
+            if let currentSession = mine.sessionID, let ended, currentSession != ended {
+                return AgentReduction(status: mine, kind: .none,
+                                      released: ReleasedSession(agent: rules.id, session: ended, at: now))
+            }
+            let session = ended ?? mine.sessionID
+            return AgentReduction(status: nil, kind: .released,
                                   released: ReleasedSession(agent: rules.id, session: session, at: now))
         case .state(let state, let detail):
             let hookSession = rules.fields.first(rules.fields.session, in: payload)
-            let inheritedTitle = (hookSession != nil && current?.sessionID != nil
-                                  && hookSession != current?.sessionID)
-                ? nil : current?.sessionTitle
+            let inheritedTitle = (hookSession != nil && mine?.sessionID != nil
+                                  && hookSession != mine?.sessionID)
+                ? nil : mine?.sessionTitle
             var status = AgentStatus(
                 agent: rules.id, name: rules.name, state: state, detail: detail,
                 tool: rules.fields.first(rules.fields.tool, in: payload),
                 message: rules.fields.first(rules.fields.summary, in: payload)
                     ?? rules.fields.first(rules.fields.message, in: payload),
                 since: now, evidence: .hook,
-                sessionID: hookSession ?? current?.sessionID,
-                lastHookAt: now, seenByScan: current?.seenByScan ?? false,
-                progress: current?.progress,
+                sessionID: hookSession ?? mine?.sessionID,
+                lastHookAt: now, seenByScan: mine?.seenByScan ?? false,
+                progress: mine?.progress,
                 sessionTitle: inheritedTitle)
-            return settle(&status, current: current, now: now)
+            return settle(&status, current: mine, now: now)
         }
     }
 
